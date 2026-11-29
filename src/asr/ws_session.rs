@@ -92,6 +92,10 @@ pub trait WsProtocol: Send + 'static {
     const MAX_COALESCE_WAIT: Duration = Duration::from_millis(120);
     const CLIENT_CLOSES_AFTER_FINAL: bool;
     const BINARY_JSON_MESSAGES: bool = false;
+    /// Optional shorter finalization timeout after end-of-stream when no speech
+    /// (neither interim partial nor committed transcript) has been observed.
+    /// When this fires, the session resolves cleanly with an empty transcript.
+    const NO_SPEECH_FINALIZE_TIMEOUT: Option<Duration> = None;
 
     fn audio_messages(&self, pcm16_le: Vec<u8>) -> Vec<Message> {
         chunk_binary_audio(pcm16_le, Self::MAX_AUDIO_FRAME_BYTES)
@@ -100,6 +104,11 @@ pub trait WsProtocol: Send + 'static {
     fn finish_messages(&self) -> Vec<Message>;
     fn on_text(&mut self, text: &str, ended: bool) -> Result<ProtocolEvent, String>;
     fn on_close(&mut self, frame: Option<CloseFrame>, ended: bool) -> Result<String, String>;
+
+    /// Returns true if the protocol has already observed any non-empty transcript text.
+    fn has_transcript(&self) -> bool {
+        false
+    }
 }
 
 pub struct ConnectedSession<P> {
@@ -473,6 +482,7 @@ async fn handle_protocol_text<P: WsProtocol>(
     on_partial: &TextCallback,
     timings: &mut AsrTimings,
     first_audio_sent_at: Option<tokio::time::Instant>,
+    saw_speech: &mut bool,
     final_tx: &mut Option<oneshot::Sender<AsrResult>>,
     delivered_at: &mut Option<tokio::time::Instant>,
     finish_timing: Option<(tokio::time::Instant, tokio::time::Instant)>,
@@ -483,6 +493,9 @@ async fn handle_protocol_text<P: WsProtocol>(
     match protocol.on_text(text, ended)? {
         ProtocolEvent::Ignore => Ok(None),
         ProtocolEvent::Partial(text) => {
+            if !text.trim().is_empty() {
+                *saw_speech = true;
+            }
             if timings.first_partial_ms.is_none()
                 && let Some(sent_at) = first_audio_sent_at
             {
@@ -549,6 +562,7 @@ async fn run_stream<P: WsProtocol>(
     let name = P::NAME;
     let (mut write, mut read) = socket.split();
     let mut ended = false;
+    let mut saw_speech = false;
     let mut pending: Option<(StreamCommand, tokio::time::Instant)> = None;
     let mut coalesce_buf: Vec<u8> = Vec::new();
     let mut coalesce_deadline: Option<tokio::time::Instant> = None;
@@ -572,6 +586,16 @@ async fn run_stream<P: WsProtocol>(
             Some(at) => (last_received + idle_timeout).min(at + CLOSE_AFTER_FINAL_TIMEOUT),
             None => last_received + idle_timeout,
         };
+        let no_speech_deadline =
+            if ended && delivered_at.is_none() && !saw_speech && !protocol.has_transcript() {
+                match (P::NO_SPEECH_FINALIZE_TIMEOUT, finish_timing) {
+                    (Some(timeout), Some((_, end_sent))) => Some(end_sent + timeout),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        let no_speech_at = no_speech_deadline.unwrap_or_else(tokio::time::Instant::now);
 
         tokio::select! {
             command = rx.recv(), if !ended && pending.is_none() && finish_after_flush.is_none() => {
@@ -695,6 +719,7 @@ async fn run_stream<P: WsProtocol>(
                             &on_partial,
                             timings,
                             first_audio_sent_at,
+                            &mut saw_speech,
                             final_tx,
                             &mut delivered_at,
                             finish_timing,
@@ -718,6 +743,7 @@ async fn run_stream<P: WsProtocol>(
                             &on_partial,
                             timings,
                             first_audio_sent_at,
+                            &mut saw_speech,
                             final_tx,
                             &mut delivered_at,
                             finish_timing,
@@ -757,6 +783,37 @@ async fn run_stream<P: WsProtocol>(
                     _ => {}
                 }
             }
+            _ = tokio::time::sleep_until(no_speech_at), if no_speech_deadline.is_some() => {
+                let now = tokio::time::Instant::now();
+                if let Some((requested, end_sent)) = finish_timing {
+                    timings.stop_to_eos_ms =
+                        Some(ms(end_sent.saturating_duration_since(requested)));
+                    timings.eos_to_final_ms = Some(ms(now.saturating_duration_since(end_sent)));
+                }
+                tracing::info!(
+                    provider = name,
+                    audio_secs = pacer.sent.as_secs_f64(),
+                    stop_to_eos_ms = ?timings.stop_to_eos_ms,
+                    eos_to_final_ms = ?timings.eos_to_final_ms,
+                    "No speech transcript received after end-of-stream; resolving empty"
+                );
+                let result = AsrResult {
+                    text: String::new(),
+                    timings: timings.clone(),
+                };
+                if let Some(tx) = final_tx.take() {
+                    let _ = tx.send(result.clone());
+                }
+                let _ = tokio::time::timeout(
+                    CLOSE_AFTER_FINAL_TIMEOUT,
+                    write.send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Normal,
+                        reason: "".into(),
+                    }))),
+                )
+                .await;
+                return Ok(result);
+            }
             _ = tokio::time::sleep_until(receive_deadline) => {
                 if delivered_at.is_some() {
                     return Ok(AsrResult {
@@ -767,5 +824,204 @@ async fn run_stream<P: WsProtocol>(
                 return Err(format!("{name} timed out waiting for server response"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::connect_async;
+
+    struct FastNoSpeechProtocol {
+        saw_transcript: bool,
+    }
+
+    impl WsProtocol for FastNoSpeechProtocol {
+        const NAME: &'static str = "TestASR";
+        const MAX_AUDIO_LEAD: Duration = Duration::from_secs(3);
+        const CATCH_UP_RATE: f64 = 4.0;
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+        const MAX_AUDIO_FRAME_BYTES: usize = 3_200;
+        const CLIENT_CLOSES_AFTER_FINAL: bool = true;
+        const NO_SPEECH_FINALIZE_TIMEOUT: Option<Duration> = Some(Duration::from_millis(80));
+
+        fn finish_messages(&self) -> Vec<Message> {
+            vec![Message::Text("EOS".into())]
+        }
+
+        fn on_text(&mut self, text: &str, ended: bool) -> Result<ProtocolEvent, String> {
+            if let Some(partial) = text.strip_prefix("PARTIAL:") {
+                self.saw_transcript = true;
+                return Ok(ProtocolEvent::Partial(partial.to_string()));
+            }
+            if let Some(final_text) = text.strip_prefix("FINAL:") {
+                self.saw_transcript = true;
+                if ended {
+                    return Ok(ProtocolEvent::Final(final_text.to_string()));
+                }
+            }
+            Ok(ProtocolEvent::Ignore)
+        }
+
+        fn on_close(&mut self, _frame: Option<CloseFrame>, _ended: bool) -> Result<String, String> {
+            Err("unexpected close".into())
+        }
+
+        fn has_transcript(&self) -> bool {
+            self.saw_transcript
+        }
+    }
+
+    #[tokio::test]
+    async fn no_speech_finalize_timeout_resolves_empty_despite_pings() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(&msg, Message::Text(t) if t.as_str() == "EOS") {
+                    // Send a Ping after EOS to verify pings don't reset the no-speech timer.
+                    let _ = ws.send(Message::Ping(vec![1, 2, 3].into())).await;
+                    // Then stay silent until the client closes.
+                    while let Some(Ok(m)) = ws.next().await {
+                        if matches!(m, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        });
+
+        let endpoint = format!("ws://{addr}");
+        let session = WsStreamSession::spawn(
+            async move {
+                let (socket, _) = connect_async(&endpoint).await.unwrap();
+                Ok(ConnectedSession {
+                    socket,
+                    protocol: FastNoSpeechProtocol {
+                        saw_transcript: false,
+                    },
+                    standby_hit: true,
+                })
+            },
+            String::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        session.feed_pcm(&vec![0.001_f32; 1600]).unwrap();
+        let started = Instant::now();
+        let result = session
+            .finish_with_timeout(started, Duration::from_secs(5))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert!(result.text.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(result.timings.stop_to_eos_ms.is_some());
+        assert!(result.timings.eos_to_final_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn no_speech_timeout_does_not_fire_when_partial_speech_arrived() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut sent_partial = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(&msg, Message::Text(t) if t.as_str() == "EOS") {
+                    break;
+                }
+                if !sent_partial {
+                    sent_partial = true;
+                    ws.send(Message::Text("PARTIAL:hello".into()))
+                        .await
+                        .unwrap();
+                }
+            }
+            // Wait longer than NO_SPEECH_FINALIZE_TIMEOUT (80 ms) before finalizing.
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            ws.send(Message::Text("FINAL:Hello.".into())).await.unwrap();
+        });
+
+        let endpoint = format!("ws://{addr}");
+        let session = WsStreamSession::spawn(
+            async move {
+                let (socket, _) = connect_async(&endpoint).await.unwrap();
+                Ok(ConnectedSession {
+                    socket,
+                    protocol: FastNoSpeechProtocol {
+                        saw_transcript: false,
+                    },
+                    standby_hit: true,
+                })
+            },
+            String::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        session.feed_pcm(&vec![0.1_f32; 1600]).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let result = session
+            .finish_with_timeout(Instant::now(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(result.text, "Hello.");
+    }
+
+    #[tokio::test]
+    async fn no_speech_timeout_starts_after_eos_not_cold_connect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(&msg, Message::Text(t) if t.as_str() == "EOS") {
+                    break;
+                }
+            }
+            // Respond quickly (30 ms) after EOS — must succeed even though connect took 120 ms.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ws.send(Message::Text("FINAL:Mac.".into())).await.unwrap();
+        });
+
+        let endpoint = format!("ws://{addr}");
+        let session = WsStreamSession::spawn(
+            async move {
+                // Simulate a cold connect slower than NO_SPEECH_FINALIZE_TIMEOUT (80 ms).
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let (socket, _) = connect_async(&endpoint).await.unwrap();
+                Ok(ConnectedSession {
+                    socket,
+                    protocol: FastNoSpeechProtocol {
+                        saw_transcript: false,
+                    },
+                    standby_hit: false,
+                })
+            },
+            String::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        session.feed_pcm(&vec![0.1_f32; 1600]).unwrap();
+        let result = session
+            .finish_with_timeout(Instant::now(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(result.text, "Mac.");
     }
 }

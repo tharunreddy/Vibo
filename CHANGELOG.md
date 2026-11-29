@@ -2,6 +2,13 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [0.1.2] - 2026-11-28
+
+### Reliability & Bug Fixes
+
+- **Fast no-speech finalization timeout (2.5 s)** — Prevents the overlay from getting stuck in **Polishing…** for 15 s when accidental silent/empty audio is sent to Gemini Live. Once `activityEnd` is sent, if no partial or committed transcript was ever received, the session resolves cleanly as `empty` after 2.5 s (anchored to `activityEnd` so cold connects never eat into the budget, and unaffected by keepalive pings).
+- **Immediate polishing cancellation & `run_seq` isolation** — Pressing `Esc` or clicking `×` while polishing now immediately aborts the in-flight finalization task and WebSocket stream (re-warming the standby socket right away), and guards state/UI transitions by `run_seq` so a cancelled run can never interfere with a subsequent dictation.
+
 ## [0.1.1] - 2026-11-27
 
 ### Performance & Reliability

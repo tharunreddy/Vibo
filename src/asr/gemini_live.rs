@@ -41,6 +41,9 @@ const GEMINI_TARGET_AUDIO_FRAME_BYTES: usize = 3_200;
 const GEMINI_MAX_AUDIO_FRAME_BYTES: usize = 6_400;
 const GEMINI_MAX_COALESCE_WAIT: Duration = Duration::from_millis(120);
 const GEMINI_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// After `activityEnd`, if Gemini has never emitted any partial or final transcript,
+/// treat silence/no-speech as an empty transcript after 2.5 s instead of stalling for 15 s.
+const GEMINI_NO_SPEECH_FINALIZE_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 /// Gemini Live closes idle pre-activity sockets at ~60s regardless of WebSocket Pings.
 /// Rotate proactively at 45s (with overlap) and never hand out a socket past 54s so we
@@ -516,6 +519,11 @@ impl WsProtocol for GeminiProtocol {
     const MAX_COALESCE_WAIT: Duration = GEMINI_MAX_COALESCE_WAIT;
     const CLIENT_CLOSES_AFTER_FINAL: bool = true;
     const BINARY_JSON_MESSAGES: bool = true;
+    const NO_SPEECH_FINALIZE_TIMEOUT: Option<Duration> = Some(GEMINI_NO_SPEECH_FINALIZE_TIMEOUT);
+
+    fn has_transcript(&self) -> bool {
+        !self.final_text.trim().is_empty() || !self.last_partial.trim().is_empty()
+    }
 
     fn audio_messages(&self, pcm16_le: Vec<u8>) -> Vec<Message> {
         if pcm16_le.is_empty() {
@@ -544,6 +552,16 @@ impl WsProtocol for GeminiProtocol {
             tracing::warn!(go_away = %go_away, "Gemini Live sent goAway");
         }
         let Some(server_content) = event.get("serverContent").filter(|v| !v.is_null()) else {
+            if ended {
+                let keys: Vec<&str> = event
+                    .as_object()
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                tracing::debug!(
+                    event_keys = ?keys,
+                    "Ignored Gemini Live frame after activityEnd"
+                );
+            }
             return Ok(ProtocolEvent::Ignore);
         };
 
@@ -596,6 +614,17 @@ impl WsProtocol for GeminiProtocol {
             }
             self.last_partial.clone_from(&partial);
             return Ok(ProtocolEvent::Partial(partial));
+        }
+
+        if ended {
+            let keys: Vec<&str> = server_content
+                .as_object()
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            tracing::debug!(
+                server_content_keys = ?keys,
+                "Ignored Gemini Live serverContent after activityEnd"
+            );
         }
 
         Ok(ProtocolEvent::Ignore)
@@ -1455,5 +1484,33 @@ mod tests {
 
         assert_eq!(result.text, "Rotated warm!");
         assert!(result.timings.standby_hit);
+    }
+
+    #[test]
+    fn gemini_protocol_tracks_transcript_presence_and_has_no_speech_timeout() {
+        assert_eq!(
+            GeminiProtocol::NO_SPEECH_FINALIZE_TIMEOUT,
+            Some(GEMINI_NO_SPEECH_FINALIZE_TIMEOUT)
+        );
+        let mut proto = GeminiProtocol::new(
+            ("wss://example".into(), "k".into()),
+            TranscriptionMode::Smart,
+        );
+        assert!(!proto.has_transcript());
+
+        // Ignored frame after activityEnd keeps has_transcript == false.
+        let ev = proto.on_text(r#"{"serverContent":{}}"#, true).unwrap();
+        assert_eq!(ev, ProtocolEvent::Ignore);
+        assert!(!proto.has_transcript());
+
+        // Interim text marks speech observed.
+        let ev = proto
+            .on_text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"hello"}}}"#,
+                false,
+            )
+            .unwrap();
+        assert_eq!(ev, ProtocolEvent::Partial("hello".into()));
+        assert!(proto.has_transcript());
     }
 }

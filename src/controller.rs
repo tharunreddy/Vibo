@@ -28,10 +28,15 @@ struct ActiveSession {
     mode: &'static str,
 }
 
+struct PolishingTask {
+    run_seq: u64,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
 #[derive(Default)]
 struct State {
     recording: Option<ActiveSession>,
-    polishing: bool,
+    polishing: Option<PolishingTask>,
     press_started_at: Option<Instant>,
     toggled_on: bool,
     last_transcript: Option<String>,
@@ -200,7 +205,7 @@ impl AppController {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let icon_state = if st.recording.is_some() {
                 tray::TrayIconState::Listening
-            } else if st.polishing {
+            } else if st.polishing.is_some() {
                 tray::TrayIconState::Polishing
             } else {
                 tray::TrayIconState::Idle
@@ -233,7 +238,7 @@ impl AppController {
                 let mut should_stop = false;
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.polishing {
+                    if st.polishing.is_some() {
                         return;
                     }
                     match s.shortcut_activation {
@@ -441,11 +446,15 @@ impl AppController {
             let Some(active) = st.recording.take() else {
                 return;
             };
-            st.polishing = true;
+            st.polishing = Some(PolishingTask {
+                run_seq: active.run_seq,
+                abort: None,
+            });
             st.toggled_on = false;
             st.press_started_at = None;
             active
         };
+        let run_seq = active.run_seq;
 
         // Signal consumer immediately so audio draining & resampler flush start in parallel
         // with Tokio task scheduling (zero CoreAudio HAL teardown on the stop critical path).
@@ -469,7 +478,7 @@ impl AppController {
         self.refresh_tray();
 
         let ctrl = Arc::clone(self);
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let span = tracing::info_span!(
                 "dictation",
                 run_id = active.run_seq,
@@ -504,9 +513,19 @@ impl AppController {
 
             let session = active.asr.lock().unwrap_or_else(|e| e.into_inner()).take();
 
+            if !ctrl.is_polishing_run(active.run_seq) {
+                if let Some(sess) = session {
+                    sess.cancel();
+                }
+                return;
+            }
+
             if cap_summary.input_silent || cap_summary.samples_16k == 0 {
                 if let Some(sess) = session {
                     sess.cancel();
+                }
+                if !ctrl.finish_polishing_state(active.run_seq) {
+                    return;
                 }
                 if cap_summary.input_silent {
                     record.outcome = DictationOutcome::Silent;
@@ -519,7 +538,6 @@ impl AppController {
                     record.outcome = DictationOutcome::Empty;
                     overlay::hide();
                 }
-                ctrl.finish_polishing_state();
                 record.log_and_persist();
                 ctrl.warm_asr();
                 ctrl.refresh_tray();
@@ -527,22 +545,20 @@ impl AppController {
             }
 
             let Some(sess) = session else {
+                if !ctrl.finish_polishing_state(active.run_seq) {
+                    return;
+                }
                 record.outcome = DictationOutcome::Cancelled;
                 overlay::hide();
-                ctrl.finish_polishing_state();
                 record.log_and_persist();
                 ctrl.refresh_tray();
                 return;
             };
 
             let asr_outcome = sess.finish(stop_requested_at).await;
-            // Check if the user cancelled while polishing.
-            let still_polishing = ctrl
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .polishing;
-            if !still_polishing {
+            // Check if the user cancelled while polishing (guarded by `run_seq` so a stale
+            // task can never interfere with a newer dictation).
+            if !ctrl.is_polishing_run(active.run_seq) {
                 record.outcome = DictationOutcome::Cancelled;
                 record.log_and_persist();
                 ctrl.warm_asr();
@@ -555,6 +571,9 @@ impl AppController {
                     record.apply_asr_timings(&res.timings);
                     let final_text = res.text.trim().to_string();
                     if final_text.is_empty() {
+                        if !ctrl.finish_polishing_state(active.run_seq) {
+                            return;
+                        }
                         record.outcome = DictationOutcome::Empty;
                         overlay::hide();
                     } else {
@@ -580,25 +599,33 @@ impl AppController {
                         record.paste_ms = Some(paste_ms);
                         record.stop_to_paste_ms = Some(total_ms);
 
+                        let owns_ui = ctrl.finish_polishing_state(active.run_seq);
                         match paste_res {
                             Ok(()) => {
                                 record.outcome = DictationOutcome::Success;
-                                overlay::hide();
+                                if owns_ui {
+                                    overlay::hide();
+                                }
                             }
                             Err(err) => {
                                 record.outcome = DictationOutcome::Failed;
                                 record.error = Some(err.clone());
                                 tracing::error!(error = %err, "Failed to paste transcript");
-                                overlay::show_notice(
-                                    "Paste failed (check Accessibility)".into(),
-                                    overlay::NoticeKind::Error,
-                                    s.overlay_position,
-                                );
+                                if owns_ui {
+                                    overlay::show_notice(
+                                        "Paste failed (check Accessibility)".into(),
+                                        overlay::NoticeKind::Error,
+                                        s.overlay_position,
+                                    );
+                                }
                             }
                         }
                     }
                 }
                 Err(err) => {
+                    if !ctrl.finish_polishing_state(active.run_seq) {
+                        return;
+                    }
                     record.outcome = DictationOutcome::Failed;
                     record.error = Some(err.clone());
                     tracing::error!(
@@ -614,27 +641,58 @@ impl AppController {
                 }
             }
 
-            ctrl.finish_polishing_state();
             record.log_and_persist();
             // Pre-warm next standby socket right after finishing so next dictation is instant.
             ctrl.warm_asr();
             ctrl.refresh_tray();
         });
+
+        let abort_handle = handle.abort_handle();
+        let cancelled_before_attach = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pol) = st.polishing.as_mut()
+                && pol.run_seq == run_seq
+            {
+                pol.abort = Some(abort_handle.clone());
+                false
+            } else {
+                true
+            }
+        };
+        if cancelled_before_attach {
+            abort_handle.abort();
+        }
     }
 
-    fn finish_polishing_state(&self) {
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.polishing = false;
-        }
-        if let Some(hk) = self
-            .hotkeys
+    fn is_polishing_run(&self, run_seq: u64) -> bool {
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .polishing
             .as_ref()
+            .is_some_and(|p| p.run_seq == run_seq)
+    }
+
+    fn finish_polishing_state(&self, run_seq: u64) -> bool {
+        let cleared = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.polishing.as_ref().is_some_and(|p| p.run_seq == run_seq) {
+                st.polishing = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared
+            && let Some(hk) = self
+                .hotkeys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
         {
             hk.set_cancel_enabled(false);
         }
+        cleared
     }
 
     fn abort_failed_recording(&self, run_seq: u64) {
@@ -666,24 +724,31 @@ impl AppController {
     }
 
     pub fn cancel_current(&self) {
-        let (active, was_polishing) = {
+        self.cancel_current_inner(true);
+    }
+
+    fn cancel_current_inner(&self, rewarm: bool) {
+        let (active, polishing) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let was_polishing = st.polishing;
-            st.polishing = false;
             st.toggled_on = false;
             st.press_started_at = None;
-            (st.recording.take(), was_polishing)
+            (st.recording.take(), st.polishing.take())
         };
+        if active.is_none() && polishing.is_none() {
+            return;
+        }
         if let Some(active) = active {
             if let Some(sess) = active.asr.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 sess.cancel();
             }
             drop(active.capture);
             tracing::info!(run_id = active.run_seq, "Cancelled active recording");
-        } else if was_polishing {
-            tracing::info!("Cancelled polishing wait");
-        } else {
-            return;
+        }
+        if let Some(pol) = polishing {
+            if let Some(abort) = pol.abort {
+                abort.abort();
+            }
+            tracing::info!(run_id = pol.run_seq, "Cancelled polishing wait");
         }
         if let Some(hk) = self
             .hotkeys
@@ -694,6 +759,9 @@ impl AppController {
             hk.set_cancel_enabled(false);
         }
         overlay::hide();
+        if rewarm {
+            self.warm_asr();
+        }
         self.refresh_tray();
     }
 
@@ -857,7 +925,7 @@ impl AppController {
                 let _ = Command::new("open").arg(dir).spawn();
             }
             tray::TrayAction::Quit => {
-                self.cancel_current();
+                self.cancel_current_inner(false);
                 crate::asr::gemini_live::clear_standby();
                 DispatchQueue::main().exec_async(|| {
                     if let Some(mtm) = MainThreadMarker::new() {
@@ -908,5 +976,53 @@ fn short_error_label(err: &str) -> String {
         "Unable to reach Gemini Live".into()
     } else {
         err.chars().take(44).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn polishing_cancel_aborts_inflight_task_and_guards_run_seq() {
+        let rt = tokio::runtime::Handle::current();
+        let ctrl = AppController::new(rt.clone(), Settings::default());
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_flag = DropFlag(Arc::clone(&dropped));
+        let handle = rt.spawn(async move {
+            let _guard = dropped_flag;
+            std::future::pending::<()>().await;
+        });
+
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.polishing = Some(PolishingTask {
+                run_seq: 42,
+                abort: Some(handle.abort_handle()),
+            });
+        }
+
+        assert!(ctrl.is_polishing_run(42));
+        assert!(!ctrl.is_polishing_run(43));
+        // A stale run_seq must NOT clear the active polishing session.
+        assert!(!ctrl.finish_polishing_state(41));
+        assert!(ctrl.is_polishing_run(42));
+
+        // Cancelling immediately aborts the in-flight polishing task.
+        ctrl.cancel_current_inner(false);
+        assert!(!ctrl.is_polishing_run(42));
+
+        let joined = handle.await;
+        assert!(joined.is_err() && joined.unwrap_err().is_cancelled());
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }
