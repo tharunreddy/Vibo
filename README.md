@@ -1,6 +1,6 @@
 # Vibo
 
-**Vibo** is a **low-latency, low-RAM**, pure-Rust native macOS menu bar dictation app powered by **Gemini 3.5 Transcribe Live** (`gemini-3.5-transcribe-live`).
+**Vibo** is a **low-latency, low-RAM**, pure-Rust native macOS menu bar dictation app powered by **Gemini Transcribe Live 1** (`gemini-transcribe-live-1`).
 
 Built directly on AppKit, CoreGraphics, and CoreAudio with zero Electron or WebView overhead, Vibo uses **~31 MB of RAM**, streams microphone audio over a pre-warmed WebSocket connection, and pastes finalized transcripts straight at your cursor in **~320 ms** (**~5 ms** local overhead) while preserving your clipboard.
 
@@ -18,9 +18,9 @@ Designed from the ground up to stay fast and out of your way:
 
 ## Features
 
-- **Low-Latency Streaming Transcription** — Connects to `gemini-3.5-transcribe-live` over bidirectional WebSockets with manual VAD (`activityStart` / `activityEnd`) and a pre-warmed **Standby Pool** (45 s overlapped socket rotation with 20 s keepalive pings) for near-instant dictation start.
+- **Low-Latency Streaming Transcription** — Connects to `gemini-transcribe-live-1` over bidirectional WebSockets with manual VAD (`activityStart` / `activityEnd`) and a pre-warmed **Standby Pool** (45 s overlapped socket rotation with 20 s keepalive pings) for near-instant dictation start.
 - **Smart Mode & Verbatim Mode** — Defaults to Gemini **Smart Mode** for clean, punctuated, self-corrected output; switch to **Verbatim** anytime from the menu bar.
-- **Custom Vocabulary & 85+ Languages** — Add up to 1,000 custom vocabulary phrases via the native menu bar dialog for recognition biasing. Automatic multilingual detection & code-switching works out of the box, with optional BCP-47 language hints in `settings.json`.
+- **Custom Vocabulary & 88 Languages** — Add up to 1,000 custom vocabulary phrases via the native menu bar dialog for recognition biasing. Automatic multilingual detection & code-switching works out of the box, with optional BCP-47 language hints in `settings.json`.
 - **Native macOS UI (Zero WebView)** —
   - Menu bar accessory app (`LSUIElement`) with a dynamic vector status icon (idle sparkle, coral-red listening indicator, cyan-to-violet polishing sparkle, and amber attention badge).
   - Non-activating dark obsidian floating pill overlay (`NSPanel`, forced `DarkAqua`) with a live 9-bar Hann-window FFT waveform, polishing spinner, and auto-dismissing status notices—legible over both Light and Dark windows and positioned on the screen under your cursor.
@@ -41,14 +41,14 @@ Designed from the ground up to stay fast and out of your way:
 - **macOS 13.0+** (Ventura or later)
 - **Rust** toolchain supporting **Edition 2024** (`rustc 1.85+`)
 - **Xcode Command Line Tools** (`codesign`, `sips`, `iconutil`) and `python3` (used by the install script to generate `Vibo.icns`)
-- A **Google Gemini API key** with access to `gemini-3.5-transcribe-live` ([how to create a Gemini API key](https://aistudio.google.com/docs/api-key))
+- A **Google Gemini API key** with access to `gemini-transcribe-live-1` ([how to create a Gemini API key](https://aistudio.google.com/docs/api-key))
   - **Tip:** **Google AI Pro** subscribers receive **$10/month** in Google Cloud & Gemini API credits via the [Google Developer Program](https://developers.google.com/program) — see [how to claim monthly AI plan credits in Google AI Studio](https://aistudio.google.com/docs/google-ai-plans#claim-api-credits).
 
 ---
 
 ## Observed Latencies
 
-Measured across 18 real-world **Smart Mode** dictation sessions on macOS with `gemini-3.5-transcribe-live` after the stop-path and standby-pool optimizations (**18/18 warm standby pool hits**, 0 cold connects):
+Measured across 18 real-world **Smart Mode** dictation sessions on macOS (baseline measured on `gemini-3.5-transcribe-live` prior to migrating to `gemini-transcribe-live-1`) after the stop-path and standby-pool optimizations (**18/18 warm standby pool hits**, 0 cold connects):
 
 | Stage | Metric | Median (p50) | p90 | Range (min–max) | What it measures |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -118,7 +118,7 @@ Most options can be changed directly from the menu bar; advanced options can be 
 | `gemini_api_key` | `string` | `""` | Gemini API key (falls back to `$GEMINI_API_KEY` if empty). Also supports `auth_tokens/...` ephemeral tokens. |
 | `gemini_live_endpoint` | `string` | `wss://generativelanguage.googleapis.com/.../BidiGenerateContent` | Custom `ws://` or `wss://` Gemini Live endpoint URL. |
 | `smart_mode` | `bool` | `true` | `true` for Gemini Smart Mode (`SMART`), `false` for `VERBATIM`. |
-| `language_codes` | `string[]` | `[]` | Optional BCP-47 language hints (e.g. `["en-US"]`). Empty enables automatic 85+ language detection. |
+| `language_codes` | `string[]` | `[]` | Optional BCP-47 language hints (e.g. `["en-US"]`). Empty enables automatic 88-language detection. |
 | `custom_vocabulary` | `string[]` | `[]` | Up to 1,000 recognition-biasing terms/phrases. |
 | `shortcut` | `string` | `"option_right+command_right"` | `handy-keys` binding string (e.g. `"option+space"`, `"option_right"`, `"command_right"`). |
 | `shortcut_activation` | `string` | `"hold_or_toggle"` | `"hold_or_toggle"`, `"push_to_talk"`, or `"toggle"`. |

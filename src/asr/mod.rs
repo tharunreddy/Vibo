@@ -1,8 +1,8 @@
 //! Pluggable cloud ASR provider boundary.
 //!
-//! v1 ships with [`gemini_live::GeminiLiveProvider`] (`gemini-3.5-transcribe-live`,
+//! v1 ships with [`gemini_live::GeminiLiveProvider`] (`gemini-transcribe-live-1`,
 //! Smart Mode). Any future streaming or batch cloud ASR (including unary
-//! `gemini-3.5-transcribe`) only needs to implement [`AsrProvider`] and [`AsrSession`].
+//! `gemini-transcribe-1`) only needs to implement [`AsrProvider`] and [`AsrSession`].
 
 pub mod gemini_live;
 pub mod ws_session;

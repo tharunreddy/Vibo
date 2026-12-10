@@ -2,6 +2,12 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [0.2.0] - 2026-12-10
+
+### Changed
+
+- **Migrated to Gemini Transcribe Live 1 (`gemini-transcribe-live-1`)** — Replaced `gemini-3.5-transcribe-live` across the live WebSocket ASR provider, menu bar UI, prompts, telemetry tests, and documentation (including 88-language automatic detection).
+
 ## [0.1.2] - 2026-11-28
 
 ### Reliability & Bug Fixes

@@ -493,7 +493,10 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
 
     menu.addItem(&make_header(
         mtm,
-        &format!("Vibo v{} — Gemini 3.5 Live", env!("CARGO_PKG_VERSION")),
+        &format!(
+            "Vibo v{} — Gemini Transcribe Live 1",
+            env!("CARGO_PKG_VERSION")
+        ),
     ));
     let word_stats_item = make_header(mtm, &telemetry::word_stats().menu_label());
     word_stats_item.setTag(TAG_WORD_STATS);
@@ -562,7 +565,7 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
     // Mode toggle & custom vocabulary
     menu.addItem(&make_item(
         mtm,
-        "Smart Mode (Gemini 3.5)",
+        "Smart Mode (Transcribe Live 1)",
         "",
         TAG_TOGGLE_SMART,
         t,
@@ -826,7 +829,7 @@ pub fn prompt_api_key_on_main(current_key: String, on_save: impl FnOnce(String) 
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str("Gemini API Key"));
         alert.setInformativeText(&NSString::from_str(
-            "Enter your Google Gemini API key for Gemini 3.5 Transcribe Live.\nStored locally in ~/Library/Application Support/Vibo/settings.json.",
+            "Enter your Google Gemini API key for Gemini Transcribe Live 1.\nStored locally in ~/Library/Application Support/Vibo/settings.json.",
         ));
         alert.addButtonWithTitle(&NSString::from_str("Save & Test"));
         alert.addButtonWithTitle(&NSString::from_str("Cancel"));
@@ -868,7 +871,7 @@ pub fn prompt_custom_vocabulary_on_main(
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str("Custom Vocabulary"));
         alert.setInformativeText(&NSString::from_str(&format!(
-            "Add words, names, or phrases to bias Gemini 3.5 recognition ({} / {} saved).\nEnter one per line or comma-separated. Press ⌘↵ to save.",
+            "Add words, names, or phrases to bias Gemini Transcribe Live 1 recognition ({} / {} saved).\nEnter one per line or comma-separated. Press ⌘↵ to save.",
             normalized.len(),
             GEMINI_MAX_CUSTOM_VOCABULARY,
         )));

@@ -1,8 +1,8 @@
-//! Gemini 3.5 Transcribe Live (`gemini-3.5-transcribe-live`) streaming ASR provider.
+//! Gemini Transcribe Live 1 (`gemini-transcribe-live-1`) streaming ASR provider.
 //!
 //! Features:
 //! - Smart Mode (`mode: "SMART"`) cumulative transcript replacement & Verbatim mode
-//! - Optional `languageCodes` (omitted when empty for automatic 85+ language detection)
+//! - Optional `languageCodes` (omitted when empty for automatic 88-language detection)
 //! - Up to 1,000 `customVocabulary` biasing terms
 //! - Manual VAD (`activityStart` → 100–200 ms coalesced PCM16LE frames → `activityEnd`)
 //! - Pre-warmed `StandbyPool` with 45s overlapped TTL rotation, 20s pings, peer-close recovery & instant claim (`standby_hit`)
@@ -32,7 +32,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use url::Url;
 
-pub const GEMINI_MODEL_NAME: &str = "gemini-3.5-transcribe-live";
+pub const GEMINI_MODEL_NAME: &str = "gemini-transcribe-live-1";
 pub const GEMINI_MAX_CUSTOM_VOCABULARY: usize = 1_000;
 
 /// Coalesce 16 kHz mono PCM16LE mic frames to ~100 ms (3,200 bytes) per WebSocket frame.
@@ -94,12 +94,12 @@ impl TranscriptionMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GeminiSessionConfig {
     pub mode: TranscriptionMode,
-    /// Optional BCP-47 hints. Empty = automatic 85+ language detection & code-switching.
+    /// Optional BCP-47 hints. Empty = automatic 88-language detection & code-switching.
     pub language_codes: Vec<String>,
     pub custom_vocabulary: Vec<String>,
 }
 
-/// Concrete [`AsrProvider`] backed by `gemini-3.5-transcribe-live`.
+/// Concrete [`AsrProvider`] backed by `gemini-transcribe-live-1`.
 #[derive(Clone, Debug)]
 pub struct GeminiLiveProvider {
     endpoint: String,

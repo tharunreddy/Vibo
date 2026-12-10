@@ -1,4 +1,4 @@
-//! Vibo — Minimal pure-Rust native macOS dictation app powered by Gemini 3.5 Transcribe Live.
+//! Vibo — Minimal pure-Rust native macOS dictation app powered by Gemini Transcribe Live 1.
 
 mod asr;
 mod audio;

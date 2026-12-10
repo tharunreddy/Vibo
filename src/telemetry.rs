@@ -441,7 +441,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(JSONL_FILE_NAME);
 
-        let mut rec = DictationRecord::new(1, "gemini-live", "gemini-3.5-transcribe-live", "smart");
+        let mut rec = DictationRecord::new(1, "gemini-live", "gemini-transcribe-live-1", "smart");
         rec.outcome = DictationOutcome::Success;
         rec.audio_duration_ms = 3200.0;
         rec.mic_ready_ms = Some(15.2);
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn omits_transcript_when_disabled() {
-        let mut rec = DictationRecord::new(2, "gemini-live", "gemini-3.5-transcribe-live", "smart");
+        let mut rec = DictationRecord::new(2, "gemini-live", "gemini-transcribe-live-1", "smart");
         rec.set_transcript("Secret note", false);
         let json = serde_json::to_value(&rec).unwrap();
         assert!(json.get("transcript").is_none());

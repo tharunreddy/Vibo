@@ -72,7 +72,7 @@ pub struct Settings {
     pub gemini_api_key: String,
     pub gemini_live_endpoint: String,
     pub smart_mode: bool,
-    /// BCP-47 language hints (e.g. `["en-US"]`). Empty = automatic detection across 85+ languages.
+    /// BCP-47 language hints (e.g. `["en-US"]`). Empty = automatic detection across 88 languages.
     pub language_codes: Vec<String>,
     /// Up to 1,000 custom vocabulary phrases for recognition biasing.
     pub custom_vocabulary: Vec<String>,
