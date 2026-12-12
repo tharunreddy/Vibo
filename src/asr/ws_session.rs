@@ -7,10 +7,12 @@
 use crate::asr::{AsrResult, AsrSession, AsrTimings, TextCallback};
 use crate::telemetry::ms;
 use futures_util::{SinkExt, StreamExt};
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::future::Future;
 use std::hash::BuildHasher;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -151,9 +153,59 @@ impl Pacer {
     }
 }
 
+thread_local! {
+    /// The [`CallbackGate`] whose callback is running on this thread, if any.
+    static ACTIVE_GATE: Cell<*const CallbackGate> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Serializes session callbacks against cancellation.
+///
+/// Once [`disable`](Self::disable) returns, no callback is running on another thread and
+/// none will start. A callback may cancel its own session: `disable` called from inside
+/// [`run`](Self::run) on the same thread returns immediately instead of deadlocking.
+pub(crate) struct CallbackGate {
+    enabled: AtomicBool,
+    in_flight: Mutex<()>,
+}
+
+impl CallbackGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(true),
+            in_flight: Mutex::new(()),
+        }
+    }
+
+    /// Runs `callback` unless the gate has been disabled.
+    pub(crate) fn run(&self, callback: impl FnOnce()) {
+        let _in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        struct Restore(*const CallbackGate);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE_GATE.with(|active| active.set(self.0));
+            }
+        }
+        let _restore = Restore(ACTIVE_GATE.with(|active| active.replace(self)));
+        callback();
+    }
+
+    /// Stops future callbacks and waits for one running on another thread to finish.
+    pub(crate) fn disable(&self) {
+        self.enabled.store(false, Ordering::Release);
+        if ACTIVE_GATE.with(|active| std::ptr::eq(active.get(), self)) {
+            // Called from inside this gate's own callback: the lock is already held here.
+            return;
+        }
+        drop(self.in_flight.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionControl {
-    callbacks_enabled: Arc<Mutex<bool>>,
+    callbacks: Arc<CallbackGate>,
     abort: AbortHandle,
 }
 
@@ -164,10 +216,7 @@ impl SessionControl {
     }
 
     fn disable_callbacks(&self) {
-        *self
-            .callbacks_enabled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = false;
+        self.callbacks.disable();
     }
 }
 
@@ -198,8 +247,8 @@ impl WsStreamSession {
     {
         let (tx, rx) = mpsc::unbounded_channel();
         let (final_tx, final_rx) = oneshot::channel();
-        let callbacks_enabled = Arc::new(Mutex::new(true));
-        let enabled = Arc::clone(&callbacks_enabled);
+        let callbacks = Arc::new(CallbackGate::new());
+        let enabled = Arc::clone(&callbacks);
         let task = tokio::spawn(async move {
             let mut final_tx = Some(final_tx);
             let result = async {
@@ -243,15 +292,12 @@ impl WsStreamSession {
                 return result;
             }
             if let Err(error) = &result {
-                let guard = enabled.lock().unwrap_or_else(|e| e.into_inner());
-                if *guard {
-                    on_error(error.clone());
-                }
+                enabled.run(|| on_error(error.clone()));
             }
             result
         });
         let control = SessionControl {
-            callbacks_enabled,
+            callbacks,
             abort: task.abort_handle(),
         };
         Self {
@@ -375,6 +421,16 @@ fn jitter_duration(max_ms: u64) -> Duration {
     Duration::from_millis(sample % (max_ms + 1))
 }
 
+/// Per-attempt connect budget: doubles from [`CONNECT_ATTEMPT_TIMEOUT`] (2 s, 4 s, 8 s, …)
+/// so a link whose full handshake takes longer than 2 s still connects on a retry instead
+/// of timing out on every attempt. Callers cap it by what remains of [`CONNECTION_TIMEOUT`].
+fn attempt_timeout(attempt: usize) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(8) as u32;
+    CONNECT_ATTEMPT_TIMEOUT
+        .saturating_mul(1 << doublings)
+        .min(CONNECTION_TIMEOUT)
+}
+
 pub(crate) async fn connect_with_retry<T, F, Fut>(
     name: &'static str,
     secret: &str,
@@ -397,7 +453,7 @@ where
         if attempt > 1 && remaining < min_window {
             break;
         }
-        let budget = remaining.min(CONNECT_ATTEMPT_TIMEOUT);
+        let budget = remaining.min(attempt_timeout(attempt));
         let retry_delay = match tokio::time::timeout(budget, attempt_fn()).await {
             Ok(Ok(value)) => {
                 if attempt > 1 {
@@ -478,7 +534,7 @@ async fn handle_protocol_text<P: WsProtocol>(
     protocol: &mut P,
     text: &str,
     ended: bool,
-    enabled: &Arc<Mutex<bool>>,
+    enabled: &CallbackGate,
     on_partial: &TextCallback,
     timings: &mut AsrTimings,
     first_audio_sent_at: Option<tokio::time::Instant>,
@@ -501,9 +557,8 @@ async fn handle_protocol_text<P: WsProtocol>(
             {
                 timings.first_partial_ms = Some(ms(sent_at.elapsed()));
             }
-            let guard = enabled.lock().unwrap_or_else(|e| e.into_inner());
-            if *guard && delivered_at.is_none() {
-                on_partial(text);
+            if delivered_at.is_none() {
+                enabled.run(|| on_partial(text));
             }
             Ok(None)
         }
@@ -553,7 +608,7 @@ async fn run_stream<P: WsProtocol>(
     socket: Socket,
     mut protocol: P,
     mut rx: mpsc::UnboundedReceiver<StreamCommand>,
-    enabled: &Arc<Mutex<bool>>,
+    enabled: &CallbackGate,
     on_partial: TextCallback,
     idle_timeout: Duration,
     timings: &mut AsrTimings,
@@ -1023,5 +1078,107 @@ mod tests {
         server.await.unwrap();
 
         assert_eq!(result.text, "Mac.");
+    }
+
+    /// Mirrors the controller: a session fails mid-recording, `on_error` runs, and the
+    /// handler cancels that same session. This used to re-lock the callback mutex on the
+    /// same thread and hang the Tokio worker forever.
+    #[test]
+    fn on_error_can_cancel_its_own_session_without_deadlock() {
+        // Never dropped: if this regresses, dropping the runtime would block on the stuck worker.
+        let rt = std::mem::ManuallyDrop::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let slot: Arc<Mutex<Option<Box<dyn AsrSession>>>> = Arc::new(Mutex::new(None));
+        let slot_for_err = Arc::clone(&slot);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
+        let on_error: TextCallback = Arc::new(move |err| {
+            if let Some(session) = slot_for_err.lock().unwrap().take() {
+                session.cancel();
+            }
+            let _ = done_tx.send(err);
+        });
+        let (go_tx, go_rx) = oneshot::channel::<()>();
+        let session = {
+            let _enter = rt.enter();
+            WsStreamSession::spawn::<FastNoSpeechProtocol, _>(
+                async move {
+                    let _ = go_rx.await;
+                    Err("simulated network failure".to_string())
+                },
+                String::new(),
+                Arc::new(|_| {}),
+                on_error,
+            )
+        };
+        *slot.lock().unwrap() = Some(Box::new(session));
+        go_tx.send(()).unwrap();
+
+        let err = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("on_error never returned: cancelling from inside the callback deadlocked");
+        assert_eq!(err, "simulated network failure");
+    }
+
+    #[test]
+    fn callback_gate_disable_waits_for_in_flight_callback_and_blocks_later_ones() {
+        let gate = Arc::new(CallbackGate::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+
+        let worker = {
+            let gate = Arc::clone(&gate);
+            let finished = Arc::clone(&finished);
+            std::thread::spawn(move || {
+                gate.run(|| {
+                    entered_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                    finished.store(true, Ordering::SeqCst);
+                });
+            })
+        };
+
+        entered_rx.recv().unwrap();
+        gate.disable();
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "disable() returned while a callback was still running on another thread"
+        );
+        worker.join().unwrap();
+
+        let mut ran = false;
+        gate.run(|| ran = true);
+        assert!(!ran, "callback ran after disable()");
+    }
+
+    #[test]
+    fn connect_attempt_budget_doubles_and_is_capped() {
+        assert_eq!(attempt_timeout(1), Duration::from_secs(2));
+        assert_eq!(attempt_timeout(2), Duration::from_secs(4));
+        assert_eq!(attempt_timeout(3), Duration::from_secs(8));
+        assert_eq!(attempt_timeout(4), CONNECTION_TIMEOUT);
+        assert_eq!(attempt_timeout(usize::MAX), CONNECTION_TIMEOUT);
+    }
+
+    /// A handshake that always takes 2.5 s used to time out on all five 2 s attempts.
+    #[tokio::test]
+    async fn connect_succeeds_when_handshake_exceeds_first_attempt_budget() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let result = connect_with_retry("TestASR", "", "timed out", move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_millis(2_500)).await;
+                Ok::<_, ConnectError>("connected")
+            }
+        })
+        .await;
+
+        assert_eq!(result, Ok("connected"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }
