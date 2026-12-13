@@ -3,7 +3,7 @@
 **Vibo** is a **low-latency, low-RAM** native macOS menu bar dictation app supporting both:
 
 - **Cloud Mode** — **Gemini Transcribe Live 1** (`gemini-transcribe-live-1`, Smart Mode) over pre-warmed bidirectional WebSockets (~300 ms stop-to-paste, ~7 ms local overhead).
-- **Local Mode** — **Cohere Transcribe 2.0 Nano** running natively on Apple Silicon GPU via [`BradleyFarquharson/cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) (~16 ms ASR) followed by local **Kapitsa** LLM post-processing (`qwen3.6-35b-a3b`).
+- **Local Mode** — **Cohere Transcribe 2.0 Nano** running natively on Apple Silicon GPU via [`BradleyFarquharson/cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) + local **Kapitsa** LLM post-processing (`qwen3.6-35b-a3b`) (~180 ms stop-to-paste: ~30 ms ASR + ~139 ms post-processing).
 
 Built directly on AppKit, CoreGraphics, and CoreAudio with zero Electron or WebView overhead, Vibo keeps a ~31 MB RAM footprint in Cloud Mode, cleanly reclaims local GPU/unified memory when switching modes or quitting, and pastes finalized transcripts straight at your cursor while preserving your clipboard.
 
@@ -56,6 +56,23 @@ Designed from the ground up to stay fast and out of your way:
 
 ## Observed Latencies
 
+Live per-run latency is always visible in the Vibo menu bar and logged to `~/Library/Logs/Vibo/transcriptions.jsonl`.
+
+### Local Mode (`cohere-metal` + Kapitsa `qwen3.6-35b-a3b`)
+
+Measured across 19 warm real-world dictation sessions on Apple Silicon (1.3–18.1 s clips, after one-time model load and first prompt prefill):
+
+| Stage | Metric | Median (p50) | p90 | Range (min–max) | What it measures |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Stop → Paste (End-to-End)** | `stop_to_paste_ms` | **180 ms** | 240 ms | 106–335 ms | Releasing the hotkey to polished text pasted at your cursor |
+| **Cohere Metal ASR** | `asr_ms` | **30.4 ms** | 36.3 ms | 15.7–69.1 ms | On-GPU Metal 4 transcription via `vibo-cohere-helper` |
+| **Kapitsa Post-Processing** | `post_process_ms` | **139 ms** | 186 ms | 87–258 ms | Local `qwen3.6-35b-a3b` cleanup over pooled loopback HTTP |
+| **Audio Stop & Drain** | `stop_to_eos_ms` | **0.4 ms** | 0.6 ms | 0.2–0.6 ms | Hotkey release through lock-free ring-buffer drain |
+| **Cursor Paste** | `paste_ms` | **1.3 ms** | 1.7 ms | 0.6–1.7 ms | Pre-snapshotted `NSPasteboard` handoff and cached `Cmd+V` injection |
+| **Local Overhead (Vibo)** | `stop_to_paste_ms − eos_to_final_ms` | **8.0 ms** | 9.8 ms | 3.9–18.5 ms | Total Vibo overhead outside ASR and LLM inference |
+
+### Cloud Mode (`gemini-transcribe-live-1`)
+
 Measured across 27 real-world **Smart Mode** dictation sessions on macOS with `gemini-transcribe-live-1` (**26/27 warm standby pool hits**, 1 cold connect):
 
 | Stage | Metric | Median (p50) | p90 | Range (min–max) | What it measures |
@@ -70,7 +87,7 @@ Measured across 27 real-world **Smart Mode** dictation sessions on macOS with `g
 | **WebSocket Attach (Cold)\*** | `connect_ms` | **312 ms** | 424 ms | 214–486 ms | Fresh TLS + WebSocket handshake + setup (when standby pool is cold) |
 | **Microphone Startup** | `mic_ready_ms` | **81 ms** | 89 ms | 67–92 ms | Opening CoreAudio input stream (varies by audio device) |
 
-> \*Cold connect stats are across 21 logged cold-start sessions (1 occurred in the 27-session `gemini-transcribe-live-1` sample, at 371 ms). Over 97% of end-to-end latency is Gemini server finalization (`eos_to_final_ms`), which varies with network RTT and utterance length. Live per-run latency is always visible in the Vibo menu bar and logged to `~/Library/Logs/Vibo/transcriptions.jsonl`.
+> \*Cold connect stats are across 21 logged cold-start sessions (1 occurred in the 27-session `gemini-transcribe-live-1` sample, at 371 ms). Over 97% of Cloud Mode end-to-end latency is Gemini server finalization (`eos_to_final_ms`), which varies with network RTT and utterance length.
 
 ---
 
