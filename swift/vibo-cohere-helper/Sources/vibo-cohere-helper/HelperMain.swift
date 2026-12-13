@@ -67,6 +67,10 @@ private struct Request: Decodable {
     let language: String?
 }
 
+private func finiteDouble(_ value: Double?) -> Double? {
+    value.flatMap { $0.isFinite ? $0 : nil }
+}
+
 private struct Response: Encodable {
     let ok: Bool
     let error: String?
@@ -96,12 +100,12 @@ private struct Response: Encodable {
             error: nil,
             loaded: loaded,
             already_loaded: alreadyLoaded,
-            load_ms: loadMs,
+            load_ms: finiteDouble(loadMs),
             text: text,
-            asr_ms: asrMs,
-            mel_ms: melMs,
-            encoder_ms: encoderMs,
-            decoder_ms: decoderMs,
+            asr_ms: finiteDouble(asrMs),
+            mel_ms: finiteDouble(melMs),
+            encoder_ms: finiteDouble(encoderMs),
+            decoder_ms: finiteDouble(decoderMs),
             tokens: tokens
         )
     }
@@ -148,7 +152,13 @@ private func logStderr(_ message: String) {
 private let responseEncoder = JSONEncoder()
 
 private func writeResponse(_ response: Response) {
-    guard var data = try? responseEncoder.encode(response) else { return }
+    var data: Data
+    do {
+        data = try responseEncoder.encode(response)
+    } catch {
+        logStderr("failed to encode response JSON: \(error.localizedDescription)")
+        data = Data(#"{"ok":false,"error":"Failed to encode helper response"}"#.utf8)
+    }
     data.append(0x0A)
     data.withUnsafeBytes { raw in
         guard let base = raw.baseAddress else { return }
@@ -269,12 +279,14 @@ struct HelperMain {
                 let maxSamples = 16_000 * 3_600
                 if sampleCount < 0 || sampleCount > maxSamples {
                     writeResponse(.fail("Invalid sample count: \(sampleCount)"))
-                    continue
+                    logStderr("invalid sample count \(sampleCount); exiting to preserve framing")
+                    break readLoop
                 }
                 let (byteCount, overflow) = sampleCount.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
                 if overflow {
                     writeResponse(.fail("Sample count overflow: \(sampleCount)"))
-                    continue
+                    logStderr("sample count overflow \(sampleCount); exiting to preserve framing")
+                    break readLoop
                 }
                 guard let pcmData = reader.readExact(byteCount) else {
                     logStderr("EOF while reading \(byteCount) PCM bytes; exiting")

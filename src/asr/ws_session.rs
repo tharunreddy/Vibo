@@ -47,36 +47,6 @@ pub fn f32_to_pcm16_le(samples: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Endpoint and secret of the last connection a provider accepted.
-pub struct VerifiedConnection(Mutex<Option<(String, String)>>);
-
-impl Default for VerifiedConnection {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl VerifiedConnection {
-    pub const fn new() -> Self {
-        Self(Mutex::new(None))
-    }
-
-    pub fn record(&self, endpoint: &str, secret: &str, ok: bool) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
-            ok.then(|| (endpoint.to_string(), secret.trim().to_string()));
-    }
-
-    pub fn forget(&self, endpoint: &str, secret: &str) {
-        let mut verified = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if verified
-            .as_ref()
-            .is_some_and(|(e, s)| e == endpoint && s == secret.trim())
-        {
-            *verified = None;
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub enum ProtocolEvent {
     Ignore,
@@ -386,11 +356,37 @@ impl Drop for WsStreamSession {
 
 pub fn redact(error: String, secret: &str) -> String {
     let secret = secret.trim();
-    if secret.is_empty() {
+    let redacted = if secret.is_empty() {
         error
     } else {
         error.replace(secret, "[REDACTED]")
+    };
+    redact_query_credentials(&redacted)
+}
+
+fn redact_query_credentials(input: &str) -> String {
+    let mut out = input.to_string();
+    for param in ["key=", "access_token="] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(param) {
+            let param_start = search_from + rel;
+            let preceded_by_query =
+                param_start > 0 && matches!(out.as_bytes()[param_start - 1], b'?' | b'&');
+            let val_start = param_start + param.len();
+            if !preceded_by_query {
+                search_from = val_start;
+                continue;
+            }
+            let val_end = out[val_start..]
+                .find(|c: char| {
+                    matches!(c, '&' | ' ' | '\t' | '\r' | '\n' | '"' | '\'' | ')' | '>')
+                })
+                .map_or(out.len(), |offset| val_start + offset);
+            out.replace_range(val_start..val_end, "[REDACTED]");
+            search_from = val_start + "[REDACTED]".len();
+        }
     }
+    out
 }
 
 #[derive(Debug, PartialEq, Eq)]

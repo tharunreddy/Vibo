@@ -20,6 +20,9 @@ use tokio::sync::oneshot;
 const HELPER_LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const HELPER_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(45);
 const HELPER_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Maximum 16 kHz mono f32 samples accepted in a single local transcription (60 minutes),
+/// matching `HelperMain.swift` so Rust never streams an oversized payload across stdin.
+pub const MAX_COHERE_SAMPLES: usize = 16_000 * 3_600;
 
 static GLOBAL_COHERE_HELPER: OnceLock<Arc<CohereHelperManager>> = OnceLock::new();
 
@@ -99,13 +102,7 @@ struct RunningHelper {
 impl RunningHelper {
     fn spawn(bin: &Path, active_pid: Arc<AtomicU32>) -> Result<Self, String> {
         let log_path = settings::logs_dir().join("cohere-helper.log");
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
+        let log_file = crate::local::sidecar::open_sidecar_log(&log_path)
             .map_err(|e| format!("Failed to open cohere-helper.log: {e}"))?;
 
         let mut cmd = Command::new(bin);
@@ -239,7 +236,7 @@ impl RunningHelper {
 
 #[cfg(unix)]
 fn kill_pid_force(pid: u32) {
-    if pid == 0 {
+    if pid <= 1 || pid > i32::MAX as u32 {
         return;
     }
     let pgid = -(pid as libc::pid_t);
@@ -442,6 +439,10 @@ fn run_ipc_worker(rx: mpsc::Receiver<HelperCmd>, finder: BinaryFinder, active_pi
     while let Ok(cmd) = rx.recv() {
         match cmd {
             HelperCmd::Load { model_dir, reply } => {
+                if reply.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                    tracing::debug!("Skipping already-cancelled Cohere load command");
+                    continue;
+                }
                 let res = handle_load(&mut helper, &finder, &active_pid, &model_dir);
                 if let Err(ref err) = res {
                     tracing::warn!(error = %err, dir = %model_dir.display(), "Cohere Metal load failed");
@@ -495,6 +496,10 @@ fn run_ipc_worker(rx: mpsc::Receiver<HelperCmd>, finder: BinaryFinder, active_pi
                 samples,
                 reply,
             } => {
+                if reply.is_closed() {
+                    tracing::debug!("Skipping already-cancelled Cohere transcribe command");
+                    continue;
+                }
                 let res = handle_transcribe(
                     &mut helper,
                     &finder,
@@ -584,6 +589,12 @@ fn handle_transcribe(
             model_dir.display()
         ));
     }
+    if samples.len() > MAX_COHERE_SAMPLES {
+        return Err(format!(
+            "Audio recording exceeds maximum local length ({} samples)",
+            MAX_COHERE_SAMPLES
+        ));
+    }
     let dir_str = model_dir.to_string_lossy().to_string();
     let helper = ensure_helper(slot, finder, active_pid)?;
     let req = HelperRequest {
@@ -658,6 +669,7 @@ pub fn find_helper_binary() -> Option<PathBuf> {
         }
     }
 
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         let dev_candidates = [
             cwd.join("swift/vibo-cohere-helper/.build/out/Products/Release/vibo-cohere-helper"),

@@ -5,8 +5,30 @@ set -euo pipefail
 # Writes weights.bin, index.json, vocab.json, and alignment.json (~871 MB) into
 # ~/.cache/cohere-metal/nano (or $COHERE_METAL_DIR if set).
 
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PACKAGE_SWIFT="$ROOT_DIR/swift/vibo-cohere-helper/Package.swift"
+
 COHERE_METAL_REPO="https://github.com/BradleyFarquharson/cohere-metal.git"
-COHERE_METAL_REV="08e47d614444fde825a8ec1c75ed0578e4f61c36"
+if [[ -z "${COHERE_METAL_REV:-}" ]]; then
+    if [[ ! -f "$PACKAGE_SWIFT" ]]; then
+        echo "Error: Package manifest not found at $PACKAGE_SWIFT"
+        exit 1
+    fi
+    COHERE_METAL_REV="$(awk '
+        /cohere-metal\.git/ { in_pkg = 1 }
+        in_pkg && /revision:/ {
+            sub(/.*revision:[[:space:]]*"/, "")
+            sub(/".*/, "")
+            print
+            exit
+        }
+        in_pkg && /\)/ { in_pkg = 0 }
+    ' "$PACKAGE_SWIFT")"
+fi
+if [[ ! "$COHERE_METAL_REV" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo "Error: Could not determine pinned cohere-metal revision from $PACKAGE_SWIFT (got: '${COHERE_METAL_REV:-empty}')"
+    exit 1
+fi
 OUT_DIR="${COHERE_METAL_DIR:-$HOME/.cache/cohere-metal/nano}"
 FORCE=0
 
@@ -69,7 +91,19 @@ echo "==> Creating temporary Python venv with $PYTHON_BIN..."
 "$WORK_DIR/venv/bin/pip" install -r "$WORK_DIR/cohere-metal/tools/requirements.txt"
 
 echo "==> Exporting Cohere Transcribe 2.0 Nano to $OUT_DIR..."
+mkdir -p "$(dirname "$OUT_DIR")"
+STAGE_DIR="$(mktemp -d "$(dirname "$OUT_DIR")/.cohere-metal-staging.XXXXXX")"
+trap 'rm -rf "$WORK_DIR" "$STAGE_DIR"' EXIT
+"$WORK_DIR/venv/bin/python" "$WORK_DIR/cohere-metal/tools/export.py" --out "$STAGE_DIR"
+
+if [[ ! -f "$STAGE_DIR/weights.bin" || ! -f "$STAGE_DIR/index.json" || ! -f "$STAGE_DIR/vocab.json" ]]; then
+    echo "Error: Cohere Metal export did not produce weights.bin/index.json/vocab.json"
+    exit 1
+fi
+
 mkdir -p "$OUT_DIR"
-"$WORK_DIR/venv/bin/python" "$WORK_DIR/cohere-metal/tools/export.py" --out "$OUT_DIR"
+for f in "$STAGE_DIR"/*; do
+    mv -f "$f" "$OUT_DIR/"
+done
 
 echo "==> Export complete: $OUT_DIR ($(du -sh "$OUT_DIR" | awk '{print $1}'))"

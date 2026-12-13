@@ -9,6 +9,7 @@ use crate::audio::sound::{self, ChimeKind};
 use crate::hotkeys::{self, HotkeyAction, HotkeyService};
 use crate::local::cohere_helper::CohereHelperManager;
 use crate::local::kapitsa::KapitsaManager;
+use crate::local::setup::{LocalSetupManager, SetupEvent, SetupStatus};
 use crate::macos::{autostart, overlay, permissions, tray};
 use crate::paste;
 use crate::secure_input;
@@ -17,10 +18,10 @@ use crate::telemetry::{self, DictationOutcome, DictationRecord};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tracing::Instrument;
 
 struct ActiveSession {
     run_seq: u64,
@@ -32,6 +33,12 @@ struct ActiveSession {
     mode: &'static str,
 }
 
+struct StartingSession {
+    run_seq: u64,
+    cancelled: bool,
+    released_at: Option<Instant>,
+}
+
 struct PolishingTask {
     run_seq: u64,
     abort: Option<tokio::task::AbortHandle>,
@@ -39,6 +46,7 @@ struct PolishingTask {
 
 #[derive(Default)]
 struct State {
+    starting: Option<StartingSession>,
     recording: Option<ActiveSession>,
     polishing: Option<PolishingTask>,
     press_started_at: Option<Instant>,
@@ -53,18 +61,26 @@ pub struct AppController {
     settings: Mutex<Settings>,
     state: Mutex<State>,
     hotkeys: Mutex<Option<HotkeyService>>,
+    log_guard: Mutex<Option<tracing_appender::non_blocking::WorkerGuard>>,
     monitor_notify: tokio::sync::Notify,
+    warm_epoch: AtomicU64,
     shutting_down: AtomicBool,
 }
 
 impl AppController {
-    pub fn new(rt: tokio::runtime::Handle, initial_settings: Settings) -> Arc<Self> {
+    pub fn new(
+        rt: tokio::runtime::Handle,
+        initial_settings: Settings,
+        log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             rt,
             settings: Mutex::new(initial_settings),
             state: Mutex::new(State::default()),
             hotkeys: Mutex::new(None),
+            log_guard: Mutex::new(log_guard),
             monitor_notify: tokio::sync::Notify::new(),
+            warm_epoch: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -74,15 +90,20 @@ impl AppController {
         let s = self.settings_snapshot();
         autostart::set_launch_at_login(s.launch_at_login);
 
-        // Reap any Kapitsa server left orphaned by a prior crash or force-kill, even if
-        // Vibo is now starting in Cloud Mode.
+        // Reap any Kapitsa server left orphaned by a prior crash or force-kill, and warm the
+        // word-count cache off the macOS main thread.
         self.rt.spawn_blocking(|| {
             KapitsaManager::global().reap_orphan_blocking(None);
+            telemetry::refresh_word_stats_blocking();
         });
 
         self.install_signal_handlers();
         self.try_init_hotkeys();
-        self.warm_asr();
+        if s.engine == DictationEngine::Local {
+            self.ensure_local_setup(None);
+        } else {
+            self.warm_asr();
+        }
         self.refresh_tray();
         self.start_background_monitors();
     }
@@ -130,16 +151,29 @@ impl AppController {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.warm_epoch.fetch_add(1, Ordering::AcqRel);
         self.cancel_current_inner(false);
         crate::asr::gemini_live::clear_standby();
+        let _ = self
+            .hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
 
         // Shut down local sidecars off the macOS main thread so the UI doesn't freeze while
-        // waiting for Kapitsa/Cohere to exit cleanly, then terminate NSApplication.
+        // waiting for Kapitsa/Cohere to exit cleanly, then flush logs and terminate NSApplication.
+        let log_guard = self
+            .log_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         std::thread::Builder::new()
             .name("vibo-shutdown".to_string())
-            .spawn(|| {
+            .spawn(move || {
+                LocalSetupManager::global().cancel();
                 CohereHelperManager::global().shutdown();
                 KapitsaManager::global().shutdown();
+                drop(log_guard);
                 DispatchQueue::main().exec_async(|| {
                     if let Some(mtm) = MainThreadMarker::new() {
                         NSApplication::sharedApplication(mtm).terminate(None);
@@ -176,18 +210,27 @@ impl AppController {
     }
 
     fn warm_asr(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let epoch = self.warm_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let s = self.settings_snapshot();
         let provider = self.build_provider(&s);
+        let ctrl = Arc::clone(self);
         match s.engine {
             DictationEngine::Cloud => {
                 let has_key = !s.effective_api_key().is_empty();
                 self.rt.spawn(async move {
-                    // Reclaim local GPU/unified memory when operating in Cloud mode.
+                    // Cancel any in-flight local setup and reclaim local GPU/unified memory.
                     let _ = tokio::task::spawn_blocking(|| {
+                        LocalSetupManager::global().cancel();
                         CohereHelperManager::global().shutdown();
                         KapitsaManager::global().shutdown();
                     })
                     .await;
+                    if ctrl.warm_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
                     if has_key {
                         provider.warm();
                     } else {
@@ -197,12 +240,114 @@ impl AppController {
             }
             DictationEngine::Local => {
                 crate::asr::gemini_live::clear_standby();
+                if LocalSetupManager::global().is_running() {
+                    return;
+                }
                 self.rt.spawn(async move {
+                    if ctrl.warm_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
                     provider.warm();
                 });
                 self.refresh_kapitsa_models_async();
             }
         }
+    }
+
+    /// Checks Local Mode prerequisites and automatically downloads/installs any missing
+    /// components (Cohere Metal weights, Kapitsa server, and Kapitsa LLM weights) in the
+    /// background, then warms Local Mode as soon as everything is ready.
+    fn ensure_local_setup(self: &Arc<Self>, already_ready_notice: Option<String>) {
+        crate::asr::gemini_live::clear_standby();
+        let s = self.settings_snapshot();
+        if s.engine != DictationEngine::Local {
+            return;
+        }
+
+        let ctrl = Arc::clone(self);
+        self.rt.spawn(async move {
+            let kapitsa_running_with_model = if s.uses_managed_kapitsa() {
+                let target = s.effective_kapitsa_model();
+                KapitsaManager::fetch_running_models(s.effective_kapitsa_port())
+                    .await
+                    .is_some_and(|running| {
+                        !running.is_empty()
+                            && running
+                                .iter()
+                                .any(|m| KapitsaManager::model_matches(m, target))
+                    })
+            } else {
+                false
+            };
+
+            let pos = s.overlay_position;
+            let noticed_start = Arc::new(AtomicBool::new(false));
+            let ctrl_cb = Arc::clone(&ctrl);
+            let started = LocalSetupManager::global().start_if_needed(
+                s,
+                kapitsa_running_with_model,
+                Arc::new(move |event| match event {
+                    SetupEvent::AlreadyReady => {
+                        if ctrl_cb.settings_snapshot().engine == DictationEngine::Local {
+                            ctrl_cb.warm_asr();
+                            if let Some(msg) = &already_ready_notice {
+                                overlay::show_notice(
+                                    msg.clone(),
+                                    overlay::NoticeKind::Warning,
+                                    pos,
+                                );
+                            }
+                        }
+                        ctrl_cb.refresh_tray();
+                    }
+                    SetupEvent::Progress(_step) => {
+                        if !noticed_start.swap(true, Ordering::AcqRel) {
+                            overlay::show_notice(
+                                "Setting up Local Mode…".into(),
+                                overlay::NoticeKind::Warning,
+                                pos,
+                            );
+                        }
+                        ctrl_cb.refresh_tray();
+                    }
+                    SetupEvent::Completed => {
+                        if ctrl_cb.settings_snapshot().engine == DictationEngine::Local {
+                            ctrl_cb.warm_asr();
+                            overlay::show_notice(
+                                "Local Mode ready".into(),
+                                overlay::NoticeKind::Warning,
+                                pos,
+                            );
+                        }
+                        ctrl_cb.refresh_tray();
+                    }
+                    SetupEvent::Cancelled => {
+                        ctrl_cb.refresh_tray();
+                    }
+                    SetupEvent::Failed(err) => {
+                        tracing::error!(error = %err, "Automatic Local Mode setup failed");
+                        if ctrl_cb.settings_snapshot().engine == DictationEngine::Local {
+                            overlay::show_notice(
+                                short_error_label(&err),
+                                overlay::NoticeKind::Error,
+                                pos,
+                            );
+                        }
+                        ctrl_cb.refresh_tray();
+                    }
+                }),
+            );
+
+            if !started {
+                // Setup is already running; remind the user smoothly.
+                overlay::show_notice(
+                    "Setting up Local Mode…".into(),
+                    overlay::NoticeKind::Warning,
+                    pos,
+                );
+            }
+            ctrl.refresh_tray();
+        });
     }
 
     fn refresh_kapitsa_models_async(self: &Arc<Self>) {
@@ -343,7 +488,16 @@ impl AppController {
         let secure_input_warning = sec_active && !hotkeys::is_modifier_only_shortcut(&s.shortcut);
         let api_key_missing =
             s.engine == DictationEngine::Cloud && s.effective_api_key().is_empty();
-        let local_warning = self.build_provider(&s).readiness_warning();
+        let local_setup_status = if s.engine == DictationEngine::Local {
+            LocalSetupManager::global().status()
+        } else {
+            SetupStatus::Idle
+        };
+        let local_warning = if local_setup_status == SetupStatus::Idle {
+            self.build_provider(&s).readiness_warning()
+        } else {
+            None
+        };
 
         tray::update(tray::TraySnapshot {
             icon_state,
@@ -353,6 +507,7 @@ impl AppController {
             secure_input_warning,
             api_key_missing,
             local_warning,
+            local_setup_status,
             kapitsa_models,
         });
     }
@@ -362,26 +517,38 @@ impl AppController {
             HotkeyAction::CancelPressed => self.cancel_current(),
             HotkeyAction::DictatePressed => {
                 let s = self.settings_snapshot();
-                let mut should_start = false;
+                let mut start_run_seq = None;
                 let mut should_stop = false;
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.polishing.is_some() {
+                    if st.polishing.is_some() || st.starting.is_some() {
                         return;
                     }
                     match s.shortcut_activation {
                         ShortcutActivation::PushToTalk => {
                             if st.recording.is_none() {
+                                let seq = telemetry::next_run_seq();
                                 st.press_started_at = Some(Instant::now());
-                                should_start = true;
+                                st.starting = Some(StartingSession {
+                                    run_seq: seq,
+                                    cancelled: false,
+                                    released_at: None,
+                                });
+                                start_run_seq = Some(seq);
                             }
                         }
                         ShortcutActivation::Toggle => {
                             if st.recording.is_some() {
                                 should_stop = true;
                             } else {
+                                let seq = telemetry::next_run_seq();
                                 st.toggled_on = true;
-                                should_start = true;
+                                st.starting = Some(StartingSession {
+                                    run_seq: seq,
+                                    cancelled: false,
+                                    released_at: None,
+                                });
+                                start_run_seq = Some(seq);
                             }
                         }
                         ShortcutActivation::HoldOrToggle => {
@@ -389,15 +556,21 @@ impl AppController {
                                 st.toggled_on = false;
                                 should_stop = true;
                             } else if st.recording.is_none() {
+                                let seq = telemetry::next_run_seq();
                                 st.press_started_at = Some(Instant::now());
                                 st.toggled_on = false;
-                                should_start = true;
+                                st.starting = Some(StartingSession {
+                                    run_seq: seq,
+                                    cancelled: false,
+                                    released_at: None,
+                                });
+                                start_run_seq = Some(seq);
                             }
                         }
                     }
                 }
-                if should_start {
-                    self.start_dictation();
+                if let Some(run_seq) = start_run_seq {
+                    self.start_dictation(run_seq);
                 } else if should_stop {
                     self.stop_and_transcribe();
                 }
@@ -408,6 +581,12 @@ impl AppController {
                 let mut should_stop = false;
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(starting) = st.starting.as_mut() {
+                        // Record release while audio/ASR is still starting so `start_dictation`
+                        // reconciles PushToTalk / HoldOrToggle without wedging the state machine.
+                        starting.released_at.get_or_insert_with(Instant::now);
+                        return;
+                    }
                     if st.recording.is_none() {
                         st.press_started_at = None;
                         return;
@@ -437,9 +616,28 @@ impl AppController {
         }
     }
 
-    fn start_dictation(self: &Arc<Self>) {
+    fn clear_starting_on_failure(&self, run_seq: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.starting.as_ref().is_some_and(|s| s.run_seq == run_seq) {
+            st.starting = None;
+            st.toggled_on = false;
+            st.press_started_at = None;
+        }
+    }
+
+    fn start_dictation(self: &Arc<Self>, run_seq: u64) {
         let s = self.settings_snapshot();
+        if s.engine == DictationEngine::Local && LocalSetupManager::global().is_running() {
+            self.clear_starting_on_failure(run_seq);
+            overlay::show_notice(
+                "Setting up Local Mode…".into(),
+                overlay::NoticeKind::Warning,
+                s.overlay_position,
+            );
+            return;
+        }
         if s.engine == DictationEngine::Cloud && s.effective_api_key().is_empty() {
+            self.clear_starting_on_failure(run_seq);
             overlay::show_notice(
                 "Set Gemini API Key in Vibo menu".into(),
                 overlay::NoticeKind::Warning,
@@ -448,6 +646,7 @@ impl AppController {
             return;
         }
         if !permissions::check_microphone() {
+            self.clear_starting_on_failure(run_seq);
             overlay::show_notice(
                 "Microphone permission required".into(),
                 overlay::NoticeKind::Error,
@@ -457,7 +656,6 @@ impl AppController {
             return;
         }
 
-        let run_seq = telemetry::next_run_seq();
         let started_at = Instant::now();
         let provider = self.build_provider(&s);
         let provider_id = provider.id();
@@ -488,6 +686,7 @@ impl AppController {
             match provider.start_session(on_partial, on_error) {
                 Ok(sess) => sess,
                 Err(err) => {
+                    self.clear_starting_on_failure(run_seq);
                     tracing::error!(error = %err, "Failed to start ASR session");
                     overlay::show_notice(
                         short_error_label(&err),
@@ -528,6 +727,7 @@ impl AppController {
         ) {
             Ok(cap) => cap,
             Err(err) => {
+                self.clear_starting_on_failure(run_seq);
                 tracing::error!(error = %err, "Failed to start microphone capture");
                 if let Some(sess) = asr_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     sess.cancel();
@@ -542,17 +742,58 @@ impl AppController {
         };
 
         let mic_name = capture.device_name.clone();
+        let threshold = Duration::from_millis(s.hold_threshold_ms);
+        let mut should_stop_immediately = false;
+        let mut aborted_during_start = None;
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.recording = Some(ActiveSession {
-                run_seq,
-                started_at,
-                capture,
-                asr: asr_slot,
-                provider_id,
-                model,
-                mode,
-            });
+            let starting = st.starting.take();
+            match starting {
+                Some(entry) if entry.run_seq == run_seq && !entry.cancelled => {
+                    st.recording = Some(ActiveSession {
+                        run_seq,
+                        started_at,
+                        capture,
+                        asr: asr_slot,
+                        provider_id,
+                        model,
+                        mode,
+                    });
+                    if let Some(released_at) = entry.released_at {
+                        match s.shortcut_activation {
+                            ShortcutActivation::PushToTalk => {
+                                st.press_started_at = None;
+                                should_stop_immediately = true;
+                            }
+                            ShortcutActivation::Toggle => {}
+                            ShortcutActivation::HoldOrToggle => {
+                                if let Some(pressed_at) = st.press_started_at.take() {
+                                    if released_at.saturating_duration_since(pressed_at)
+                                        >= threshold
+                                    {
+                                        should_stop_immediately = true;
+                                    } else {
+                                        st.toggled_on = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    st.toggled_on = false;
+                    st.press_started_at = None;
+                    aborted_during_start = Some((asr_slot, capture));
+                }
+            }
+        }
+
+        if let Some((asr_slot, capture)) = aborted_during_start {
+            if let Some(sess) = asr_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                sess.cancel();
+            }
+            drop(capture);
+            return;
         }
 
         if let Some(hk) = self
@@ -565,6 +806,10 @@ impl AppController {
         }
         overlay::show_listening(mic_name, s.overlay_position);
         self.refresh_tray();
+
+        if should_stop_immediately {
+            self.stop_and_transcribe();
+        }
     }
 
     fn stop_and_transcribe(self: &Arc<Self>) {
@@ -606,174 +851,196 @@ impl AppController {
         self.refresh_tray();
 
         let ctrl = Arc::clone(self);
-        let handle = self.rt.spawn(async move {
-            let span = tracing::info_span!(
-                "dictation",
-                run_id = active.run_seq,
-                provider = active.provider_id,
-                mode = active.mode
-            );
-            let _enter = span.enter();
+        let span = tracing::info_span!(
+            "dictation",
+            run_id = active.run_seq,
+            provider = active.provider_id,
+            mode = active.mode
+        );
+        let handle = self.rt.spawn(
+            async move {
+                let mut record = DictationRecord::new(
+                    active.run_seq,
+                    active.provider_id,
+                    &active.model,
+                    active.mode,
+                );
 
-            let mut record = DictationRecord::new(
-                active.run_seq,
-                active.provider_id,
-                &active.model,
-                active.mode,
-            );
+                // Consumer was already unparked by `signal_stop()`; joining it drains the ring
+                // buffer and flushes the resampler in <1 ms while CoreAudio teardown runs detached.
+                let capture = active.capture;
+                let cap_summary = tokio::task::spawn_blocking(move || capture.stop())
+                    .await
+                    .unwrap_or(crate::audio::capture::CaptureSummary {
+                        samples_16k: 0,
+                        input_silent: false,
+                        stream_failed: false,
+                        mic_ready_ms: None,
+                    });
 
-            // Consumer was already unparked by `signal_stop()`; joining it drains the ring
-            // buffer and flushes the resampler in <1 ms while CoreAudio teardown runs detached.
-            let capture = active.capture;
-            let cap_summary = tokio::task::spawn_blocking(move || capture.stop())
-                .await
-                .unwrap_or(crate::audio::capture::CaptureSummary {
-                    samples_16k: 0,
-                    input_silent: false,
-                    mic_ready_ms: None,
-                });
+                record.audio_duration_ms =
+                    ((cap_summary.samples_16k as f64 / TARGET_SAMPLE_RATE as f64) * 1_000.0 * 10.0)
+                        .round()
+                        / 10.0;
+                record.mic_ready_ms = cap_summary.mic_ready_ms;
 
-            record.audio_duration_ms =
-                ((cap_summary.samples_16k as f64 / TARGET_SAMPLE_RATE as f64) * 1_000.0 * 10.0)
-                    .round()
-                    / 10.0;
-            record.mic_ready_ms = cap_summary.mic_ready_ms;
+                let session = active.asr.lock().unwrap_or_else(|e| e.into_inner()).take();
 
-            let session = active.asr.lock().unwrap_or_else(|e| e.into_inner()).take();
-
-            if !ctrl.is_polishing_run(active.run_seq) {
-                if let Some(sess) = session {
-                    sess.cancel();
-                }
-                return;
-            }
-
-            if cap_summary.input_silent || cap_summary.samples_16k == 0 {
-                if let Some(sess) = session {
-                    sess.cancel();
-                }
-                if !ctrl.finish_polishing_state(active.run_seq) {
-                    return;
-                }
-                if cap_summary.input_silent {
-                    record.outcome = DictationOutcome::Silent;
-                    overlay::show_notice(
-                        "Microphone is silent".into(),
-                        overlay::NoticeKind::Warning,
-                        s.overlay_position,
-                    );
-                } else {
-                    record.outcome = DictationOutcome::Empty;
-                    overlay::hide();
-                }
-                record.log_and_persist();
-                ctrl.warm_asr();
-                ctrl.refresh_tray();
-                return;
-            }
-
-            let Some(sess) = session else {
-                if !ctrl.finish_polishing_state(active.run_seq) {
-                    return;
-                }
-                record.outcome = DictationOutcome::Cancelled;
-                overlay::hide();
-                record.log_and_persist();
-                ctrl.refresh_tray();
-                return;
-            };
-
-            let asr_outcome = sess.finish(stop_requested_at).await;
-            // Check if the user cancelled while polishing (guarded by `run_seq` so a stale
-            // task can never interfere with a newer dictation).
-            if !ctrl.is_polishing_run(active.run_seq) {
-                record.outcome = DictationOutcome::Cancelled;
-                record.log_and_persist();
-                ctrl.warm_asr();
-                ctrl.refresh_tray();
-                return;
-            }
-
-            match asr_outcome {
-                Ok(res) => {
-                    record.apply_asr_timings(&res.timings);
-                    let final_text = res.text.trim().to_string();
-                    if final_text.is_empty() {
-                        if !ctrl.finish_polishing_state(active.run_seq) {
-                            return;
-                        }
-                        record.outcome = DictationOutcome::Empty;
-                        overlay::hide();
-                    } else {
-                        record.set_transcript(&final_text, s.log_transcript_text);
-                        {
-                            let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.last_transcript = Some(final_text.clone());
-                        }
-                        let paste_start = Instant::now();
-                        let mut paste_text = final_text;
-                        if s.append_trailing_space {
-                            paste_text.push(' ');
-                        }
-                        let preserve = s.preserve_clipboard;
-                        let paste_res = tokio::task::spawn_blocking(move || {
-                            paste::paste_at_cursor(&paste_text, preserve)
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(format!("Paste task failed: {e}")));
-
-                        let paste_ms = telemetry::ms(paste_start.elapsed());
-                        let total_ms = telemetry::ms(stop_requested_at.elapsed());
-                        record.paste_ms = Some(paste_ms);
-                        record.stop_to_paste_ms = Some(total_ms);
-
-                        let owns_ui = ctrl.finish_polishing_state(active.run_seq);
-                        match paste_res {
-                            Ok(()) => {
-                                record.outcome = DictationOutcome::Success;
-                                if owns_ui {
-                                    overlay::hide();
-                                }
-                            }
-                            Err(err) => {
-                                record.outcome = DictationOutcome::Failed;
-                                record.error = Some(err.clone());
-                                tracing::error!(error = %err, "Failed to paste transcript");
-                                if owns_ui {
-                                    overlay::show_notice(
-                                        "Paste failed (check Accessibility)".into(),
-                                        overlay::NoticeKind::Error,
-                                        s.overlay_position,
-                                    );
-                                }
-                            }
-                        }
+                if !ctrl.is_polishing_run(active.run_seq) {
+                    if let Some(sess) = session {
+                        sess.cancel();
                     }
+                    return;
                 }
-                Err(err) => {
+
+                if cap_summary.stream_failed && cap_summary.samples_16k == 0 {
+                    if let Some(sess) = session {
+                        sess.cancel();
+                    }
                     if !ctrl.finish_polishing_state(active.run_seq) {
                         return;
                     }
                     record.outcome = DictationOutcome::Failed;
-                    record.error = Some(err.clone());
-                    tracing::error!(
-                        elapsed_ms = active.started_at.elapsed().as_millis() as u64,
-                        error = %err,
-                        "Transcription failed"
-                    );
+                    record.error = Some("Audio input stream failed".to_string());
                     overlay::show_notice(
-                        short_error_label(&err),
+                        "Microphone disconnected".into(),
                         overlay::NoticeKind::Error,
                         s.overlay_position,
                     );
+                    record.log_and_persist();
+                    ctrl.warm_asr();
+                    ctrl.refresh_tray();
+                    return;
                 }
-            }
 
-            record.log_and_persist();
-            // Pre-warm next standby socket right after finishing so next dictation is instant.
-            ctrl.warm_asr();
-            ctrl.refresh_tray();
-        });
+                if cap_summary.input_silent || cap_summary.samples_16k == 0 {
+                    if let Some(sess) = session {
+                        sess.cancel();
+                    }
+                    if !ctrl.finish_polishing_state(active.run_seq) {
+                        return;
+                    }
+                    if cap_summary.input_silent {
+                        record.outcome = DictationOutcome::Silent;
+                        overlay::show_notice(
+                            "Microphone is silent".into(),
+                            overlay::NoticeKind::Warning,
+                            s.overlay_position,
+                        );
+                    } else {
+                        record.outcome = DictationOutcome::Empty;
+                        overlay::hide();
+                    }
+                    record.log_and_persist();
+                    ctrl.warm_asr();
+                    ctrl.refresh_tray();
+                    return;
+                }
+
+                let Some(sess) = session else {
+                    if !ctrl.finish_polishing_state(active.run_seq) {
+                        return;
+                    }
+                    record.outcome = DictationOutcome::Cancelled;
+                    overlay::hide();
+                    record.log_and_persist();
+                    ctrl.refresh_tray();
+                    return;
+                };
+
+                let asr_outcome = sess.finish(stop_requested_at).await;
+                // Check if the user cancelled while polishing (guarded by `run_seq` so a stale
+                // task can never interfere with a newer dictation).
+                if !ctrl.is_polishing_run(active.run_seq) {
+                    record.outcome = DictationOutcome::Cancelled;
+                    record.log_and_persist();
+                    ctrl.warm_asr();
+                    ctrl.refresh_tray();
+                    return;
+                }
+
+                match asr_outcome {
+                    Ok(res) => {
+                        record.apply_asr_timings(&res.timings);
+                        let final_text = res.text.trim().to_string();
+                        if final_text.is_empty() {
+                            if !ctrl.finish_polishing_state(active.run_seq) {
+                                return;
+                            }
+                            record.outcome = DictationOutcome::Empty;
+                            overlay::hide();
+                        } else {
+                            record.set_transcript(&final_text, s.log_transcript_text);
+                            {
+                                let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.last_transcript = Some(final_text.clone());
+                            }
+                            let paste_start = Instant::now();
+                            let mut paste_text = final_text;
+                            if s.append_trailing_space {
+                                paste_text.push(' ');
+                            }
+                            let preserve = s.preserve_clipboard;
+                            let paste_res = tokio::task::spawn_blocking(move || {
+                                paste::paste_at_cursor(&paste_text, preserve)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Paste task failed: {e}")));
+
+                            let paste_ms = telemetry::ms(paste_start.elapsed());
+                            let total_ms = telemetry::ms(stop_requested_at.elapsed());
+                            record.paste_ms = Some(paste_ms);
+                            record.stop_to_paste_ms = Some(total_ms);
+
+                            let owns_ui = ctrl.finish_polishing_state(active.run_seq);
+                            match paste_res {
+                                Ok(()) => {
+                                    record.outcome = DictationOutcome::Success;
+                                    if owns_ui {
+                                        overlay::hide();
+                                    }
+                                }
+                                Err(err) => {
+                                    record.outcome = DictationOutcome::Failed;
+                                    record.error = Some(err.clone());
+                                    tracing::error!(error = %err, "Failed to paste transcript");
+                                    if owns_ui {
+                                        overlay::show_notice(
+                                            "Paste failed (check Accessibility)".into(),
+                                            overlay::NoticeKind::Error,
+                                            s.overlay_position,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !ctrl.finish_polishing_state(active.run_seq) {
+                            return;
+                        }
+                        record.outcome = DictationOutcome::Failed;
+                        record.error = Some(err.clone());
+                        tracing::error!(
+                            elapsed_ms = active.started_at.elapsed().as_millis() as u64,
+                            error = %err,
+                            "Transcription failed"
+                        );
+                        overlay::show_notice(
+                            short_error_label(&err),
+                            overlay::NoticeKind::Error,
+                            s.overlay_position,
+                        );
+                    }
+                }
+
+                record.log_and_persist();
+                // Pre-warm next standby socket right after finishing so next dictation is instant.
+                ctrl.warm_asr();
+                ctrl.refresh_tray();
+            }
+            .instrument(span),
+        );
 
         let abort_handle = handle.abort_handle();
         let cancelled_before_attach = {
@@ -826,7 +1093,14 @@ impl AppController {
     fn abort_failed_recording(&self, run_seq: u64) {
         let active = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.recording.as_ref().is_some_and(|r| r.run_seq == run_seq) {
+            if let Some(starting) = st.starting.as_mut()
+                && starting.run_seq == run_seq
+            {
+                starting.cancelled = true;
+                st.toggled_on = false;
+                st.press_started_at = None;
+                None
+            } else if st.recording.as_ref().is_some_and(|r| r.run_seq == run_seq) {
                 st.toggled_on = false;
                 st.press_started_at = None;
                 st.recording.take()
@@ -856,13 +1130,19 @@ impl AppController {
     }
 
     fn cancel_current_inner(self: &Arc<Self>, rewarm: bool) {
-        let (active, polishing) = {
+        let (cancelled_starting, active, polishing) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.toggled_on = false;
             st.press_started_at = None;
-            (st.recording.take(), st.polishing.take())
+            let cancelled_starting = if let Some(starting) = st.starting.as_mut() {
+                starting.cancelled = true;
+                true
+            } else {
+                false
+            };
+            (cancelled_starting, st.recording.take(), st.polishing.take())
         };
-        if active.is_none() && polishing.is_none() {
+        if !cancelled_starting && active.is_none() && polishing.is_none() {
             return;
         }
         if let Some(active) = active {
@@ -910,13 +1190,21 @@ impl AppController {
             tray::TrayAction::SetEngine(engine) => {
                 self.cancel_current_inner(false);
                 let s = self.update_settings(|s| s.engine = engine);
-                self.warm_asr();
-                self.refresh_tray();
-                overlay::show_notice(
-                    format!("Switched to {}", engine.label()),
-                    overlay::NoticeKind::Warning,
-                    s.overlay_position,
-                );
+                match engine {
+                    DictationEngine::Cloud => {
+                        self.warm_asr();
+                        self.refresh_tray();
+                        overlay::show_notice(
+                            format!("Switched to {}", engine.label()),
+                            overlay::NoticeKind::Warning,
+                            s.overlay_position,
+                        );
+                    }
+                    DictationEngine::Local => {
+                        self.ensure_local_setup(Some(format!("Switched to {}", engine.label())));
+                        self.refresh_tray();
+                    }
+                }
             }
             tray::TrayAction::OpenPostProcessPromptDialog => {
                 let current = self
@@ -948,17 +1236,26 @@ impl AppController {
                 if trimmed.is_empty() {
                     return;
                 }
+                LocalSetupManager::global().cancel();
                 let s = self.update_settings(|s| s.local_kapitsa_model = trimmed.clone());
-                self.warm_asr();
+                if s.engine == DictationEngine::Local {
+                    self.ensure_local_setup(Some(format!("Kapitsa model: {trimmed}")));
+                } else {
+                    self.warm_asr();
+                }
                 self.refresh_tray();
-                overlay::show_notice(
-                    format!("Kapitsa model: {trimmed}"),
-                    overlay::NoticeKind::Warning,
-                    s.overlay_position,
-                );
             }
             tray::TrayAction::RefreshKapitsaModels => {
                 self.refresh_kapitsa_models_async();
+            }
+            tray::TrayAction::RetryLocalSetup => {
+                LocalSetupManager::global().cancel();
+                self.ensure_local_setup(Some("Local Mode ready".into()));
+                self.refresh_tray();
+            }
+            tray::TrayAction::CancelLocalSetup => {
+                LocalSetupManager::global().cancel();
+                self.refresh_tray();
             }
             tray::TrayAction::OpenCustomVocabularyDialog => {
                 let current = self.settings_snapshot().custom_vocabulary;
@@ -1093,12 +1390,12 @@ impl AppController {
                 if !path.exists() {
                     let _ = self.settings_snapshot().save();
                 }
-                let _ = Command::new("open").arg(path).spawn();
+                permissions::open_path(&path);
             }
             tray::TrayAction::OpenLogsFolder => {
                 let dir = settings::logs_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = Command::new("open").arg(dir).spawn();
+                permissions::open_path(&dir);
             }
             tray::TrayAction::Quit => {
                 self.shutdown_and_terminate();
@@ -1141,7 +1438,13 @@ fn short_error_label(err: &str) -> String {
     {
         "Invalid Gemini API Key".into()
     } else if lower.contains("macos 26") {
-        "Cohere Metal requires macOS 26+".into()
+        "Local Mode requires macOS 26+".into()
+    } else if lower.contains("apple silicon") {
+        "Local Mode requires Apple Silicon".into()
+    } else if lower.contains("homebrew") {
+        "Install Homebrew (brew.sh) for Kapitsa".into()
+    } else if lower.contains("python") {
+        "Python 3 required for Cohere setup".into()
     } else if lower.contains("cohere") && (lower.contains("not found") || lower.contains("missing"))
     {
         "Cohere model or helper missing".into()
@@ -1179,7 +1482,7 @@ mod tests {
     #[tokio::test]
     async fn polishing_cancel_aborts_inflight_task_and_guards_run_seq() {
         let rt = tokio::runtime::Handle::current();
-        let ctrl = AppController::new(rt.clone(), Settings::default());
+        let ctrl = AppController::new(rt.clone(), Settings::default(), None);
 
         let dropped = Arc::new(AtomicBool::new(false));
         let dropped_flag = DropFlag(Arc::clone(&dropped));
@@ -1209,5 +1512,27 @@ mod tests {
         let joined = handle.await;
         assert!(joined.is_err() && joined.unwrap_err().is_cancelled());
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn release_during_starting_is_recorded_instead_of_clearing_press_time() {
+        let rt = tokio::runtime::Handle::current();
+        let ctrl = AppController::new(rt, Settings::default(), None);
+        let pressed_at = Instant::now();
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.press_started_at = Some(pressed_at);
+            st.starting = Some(StartingSession {
+                run_seq: 7,
+                cancelled: false,
+                released_at: None,
+            });
+        }
+
+        ctrl.handle_hotkey(HotkeyAction::DictateReleased);
+
+        let st = ctrl.state.lock().unwrap();
+        assert_eq!(st.press_started_at, Some(pressed_at));
+        assert!(st.starting.as_ref().unwrap().released_at.is_some());
     }
 }

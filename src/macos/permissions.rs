@@ -6,11 +6,12 @@ use objc2_app_kit::NSWorkspace;
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_foundation::{NSString, NSURL};
 use std::ffi::c_void;
+use std::path::Path;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -47,7 +48,7 @@ impl PermissionSnapshot {
 }
 
 pub fn check_accessibility() -> bool {
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 pub fn prompt_accessibility() -> bool {
@@ -62,7 +63,7 @@ pub fn prompt_accessibility() -> bool {
             &kCFTypeDictionaryKeyCallBacks as *const c_void,
             &kCFTypeDictionaryValueCallBacks as *const c_void,
         );
-        let trusted = AXIsProcessTrustedWithOptions(dict);
+        let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
         if !dict.is_null() {
             CFRelease(dict);
         }
@@ -80,7 +81,7 @@ pub fn check_microphone() -> bool {
     status == AVAuthorizationStatus::Authorized
 }
 
-pub fn request_microphone(on_done: impl Fn(bool) + 'static) {
+pub fn request_microphone(on_done: impl Fn(bool) + Send + Sync + 'static) {
     unsafe {
         let Some(media_type) = AVMediaTypeAudio else {
             on_done(false);
@@ -116,6 +117,14 @@ pub fn open_url(url: &str) {
         let workspace = NSWorkspace::sharedWorkspace();
         let _ = workspace.openURL(&ns_url);
     }
+}
+
+/// Opens a local file or directory in Finder / its default macOS app without spawning a subprocess.
+pub fn open_path(path: &Path) {
+    let ns_path = NSString::from_str(&path.to_string_lossy());
+    let ns_url = NSURL::fileURLWithPath(&ns_path);
+    let workspace = NSWorkspace::sharedWorkspace();
+    let _ = workspace.openURL(&ns_url);
 }
 
 pub fn open_microphone_settings() {

@@ -141,7 +141,9 @@ pub struct HeldPasteChord;
 /// Must be called on the macOS main thread.
 pub fn press_paste_chord() -> Result<HeldPasteChord, String> {
     let v_keycode = resolve_command_v_keycode();
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok_or_else(|| {
+    // Use a Private event source so lingering physical hotkey modifiers cannot combine
+    // with the synthetic Cmd+V chord (e.g., turning Cmd+V into Cmd+Opt+V).
+    let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
         "Failed to create CGEventSource (check Accessibility permission)".to_string()
     })?;
 
@@ -166,7 +168,7 @@ pub fn press_paste_chord() -> Result<HeldPasteChord, String> {
 
 /// Releases the held Command modifier from [`press_paste_chord`].
 pub fn release_paste_chord(_held: HeldPasteChord) {
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+    let Some(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
         return;
     };
     if let Some(cmd_up) = CGEvent::new_keyboard_event(Some(&source), COMMAND_KEYCODE, false) {

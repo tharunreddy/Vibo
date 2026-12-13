@@ -30,5 +30,44 @@ jobs:
 
       - name: Run unit tests
         run: cargo test
-        # Note: swift/vibo-cohere-helper targets macOS 26 / Metal 4 tensor ops via cohere-metal
-        # and is built on Apple Silicon hosts by scripts/install-macos.sh.
+
+      - name: Verify cohere-metal pin consistency
+        run: |
+          set -euo pipefail
+          SWIFT_REV="$(awk '
+            /cohere-metal\.git/ { in_pkg = 1 }
+            in_pkg && /revision:/ {
+              sub(/.*revision:[[:space:]]*"/, "")
+              sub(/".*/, "")
+              print
+              exit
+            }
+            in_pkg && /\)/ { in_pkg = 0 }
+          ' swift/vibo-cohere-helper/Package.swift)"
+
+          RESOLVED_REV="$(python3 -c '
+          import json
+          with open("swift/vibo-cohere-helper/Package.resolved", encoding="utf-8") as f:
+              data = json.load(f)
+          for pin in data.get("pins", []):
+              if pin.get("identity") == "cohere-metal":
+                  print(pin["state"]["revision"])
+                  break
+          ')"
+
+          if [[ -z "$SWIFT_REV" || "$SWIFT_REV" != "$RESOLVED_REV" ]]; then
+            echo "::error::cohere-metal revision mismatch: Package.swift='$SWIFT_REV' vs Package.resolved='$RESOLVED_REV'"
+            exit 1
+          fi
+          echo "Verified cohere-metal pin: $SWIFT_REV"
+
+      - name: Build vibo-cohere-helper (macOS 26+ SDK)
+        run: |
+          set -euo pipefail
+          SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo "0")"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] && [[ "$SDK_MAJOR" -ge 26 ]]; then
+            swift build --package-path swift/vibo-cohere-helper -c release
+          else
+            echo "Skipping vibo-cohere-helper build (runner macOS SDK ${SDK_VER} < 26; Metal 4 requires macOS 26+ SDK)"
+          fi

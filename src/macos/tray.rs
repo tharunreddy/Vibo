@@ -5,6 +5,7 @@ use crate::asr::gemini_live::GEMINI_MAX_CUSTOM_VOCABULARY;
 use crate::audio::capture;
 use crate::hotkeys;
 use crate::local::kapitsa::KapitsaManager;
+use crate::local::setup::SetupStatus;
 use crate::macos::permissions;
 use crate::settings::{
     self, DEFAULT_POST_PROCESS_PROMPT, DictationEngine, OverlayPosition, Settings,
@@ -14,7 +15,7 @@ use crate::telemetry;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, ProtocolObject};
+use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
@@ -27,6 +28,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub enum TrayAction {
     OpenPostProcessPromptDialog,
     SelectKapitsaModel(String),
     RefreshKapitsaModels,
+    RetryLocalSetup,
+    CancelLocalSetup,
     SelectMicrophone(Option<String>),
     SetShortcut(String),
     RecordShortcutInteractive,
@@ -69,6 +73,7 @@ pub struct TraySnapshot {
     pub secure_input_warning: bool,
     pub api_key_missing: bool,
     pub local_warning: Option<String>,
+    pub local_setup_status: SetupStatus,
     pub kapitsa_models: Vec<String>,
 }
 
@@ -104,6 +109,8 @@ const TAG_CUSTOM_VOCAB: isize = 26;
 const TAG_WORD_STATS: isize = 27;
 const TAG_MIC_SUBMENU: isize = 28;
 const TAG_POST_PROCESS_PROMPT: isize = 29;
+const TAG_RETRY_LOCAL_SETUP: isize = 30;
+const TAG_CANCEL_LOCAL_SETUP: isize = 31;
 const TAG_API_KEY: isize = 20;
 const TAG_PERMISSIONS: isize = 21;
 const TAG_OPEN_SETTINGS: isize = 22;
@@ -124,6 +131,11 @@ define_class!(
     unsafe impl NSMenuDelegate for ViboMenuTarget {
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, menu: &NSMenu) {
+            TRAY.with(|slot| {
+                if let Some(inner) = slot.borrow().as_ref() {
+                    inner.menu_open.set(true);
+                }
+            });
             if let Some(item) = menu.itemWithTag(TAG_WORD_STATS) {
                 let label = telemetry::word_stats().menu_label();
                 item.setTitle(&NSString::from_str(&label));
@@ -141,15 +153,33 @@ define_class!(
                 (self.ivars().on_action)(TrayAction::RefreshKapitsaModels);
             }
         }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            let deferred = TRAY.with(|slot| {
+                let borrow = slot.borrow();
+                let inner = borrow.as_ref()?;
+                inner.menu_open.set(false);
+                inner.deferred_snapshot.borrow_mut().take()
+            });
+            if let Some(snapshot) = deferred
+                && let Some(mtm) = MainThreadMarker::new()
+            {
+                TRAY.with(|slot| {
+                    if let Some(inner) = slot.borrow().as_ref() {
+                        rebuild_menu(mtm, inner, &snapshot);
+                    }
+                });
+            }
+        }
     }
 
     impl ViboMenuTarget {
         #[unsafe(method(onMenuItem:))]
-        fn on_menu_item(&self, sender: *mut AnyObject) {
-            if sender.is_null() {
+        fn on_menu_item(&self, sender: Option<&NSMenuItem>) {
+            let Some(item) = sender else {
                 return;
-            }
-            let item: &NSMenuItem = unsafe { &*(sender as *const NSMenuItem) };
+            };
             let tag = item.tag();
             let action = match tag {
                 TAG_CANCEL => Some(TrayAction::Cancel),
@@ -158,6 +188,8 @@ define_class!(
                 TAG_ENGINE_LOCAL => Some(TrayAction::SetEngine(DictationEngine::Local)),
                 TAG_CUSTOM_VOCAB => Some(TrayAction::OpenCustomVocabularyDialog),
                 TAG_POST_PROCESS_PROMPT => Some(TrayAction::OpenPostProcessPromptDialog),
+                TAG_RETRY_LOCAL_SETUP => Some(TrayAction::RetryLocalSetup),
+                TAG_CANCEL_LOCAL_SETUP => Some(TrayAction::CancelLocalSetup),
                 TAG_MIC_DEFAULT => Some(TrayAction::SelectMicrophone(None)),
                 TAG_RECORD_SHORTCUT => Some(TrayAction::RecordShortcutInteractive),
                 TAG_PRESET_R_OPT_CMD => Some(TrayAction::SetShortcut("option_right+command_right".into())),
@@ -227,10 +259,13 @@ struct TrayInner {
     target: Retained<ViboMenuTarget>,
     last_icon: Cell<Option<(TrayIconState, bool)>>,
     kapitsa_root: RefCell<Option<Retained<NSMenuItem>>>,
+    menu_open: Cell<bool>,
+    deferred_snapshot: RefCell<Option<TraySnapshot>>,
 }
 
 thread_local! {
     static TRAY: RefCell<Option<TrayInner>> = const { RefCell::new(None) };
+    static CAPTURE_PREVIEW: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
 }
 
 fn make_item(
@@ -519,6 +554,8 @@ pub fn init_on_main(mtm: MainThreadMarker, on_action: Arc<dyn Fn(TrayAction) + S
             target,
             last_icon: Cell::new(Some((TrayIconState::Idle, false))),
             kapitsa_root: RefCell::new(None),
+            menu_open: Cell::new(false),
+            deferred_snapshot: RefCell::new(None),
         });
     });
 }
@@ -550,6 +587,22 @@ pub fn update(snapshot: TraySnapshot) {
         TRAY.with(|slot| {
             let borrow = slot.borrow();
             let Some(inner) = borrow.as_ref() else { return };
+            if inner.menu_open.get() {
+                // Keep icon current immediately, but defer swapping the NSMenu until it closes
+                // so background refreshes never dismiss an open dropdown.
+                let warning = !snapshot.permissions_ok
+                    || snapshot.secure_input_warning
+                    || snapshot.api_key_missing
+                    || snapshot.local_warning.is_some()
+                    || snapshot.local_setup_status.failed_label().is_some();
+                let icon_key = (snapshot.icon_state, warning);
+                if inner.last_icon.get() != Some(icon_key) {
+                    set_status_icon(mtm, &inner.status_item, snapshot.icon_state, warning);
+                    inner.last_icon.set(Some(icon_key));
+                }
+                *inner.deferred_snapshot.borrow_mut() = Some(snapshot);
+                return;
+            }
             rebuild_menu(mtm, inner, &snapshot);
         });
     });
@@ -559,7 +612,8 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
     let warning = !snap.permissions_ok
         || snap.secure_input_warning
         || snap.api_key_missing
-        || snap.local_warning.is_some();
+        || snap.local_warning.is_some()
+        || snap.local_setup_status.failed_label().is_some();
     let icon_key = (snap.icon_state, warning);
     if inner.last_icon.get() != Some(icon_key) {
         set_status_icon(mtm, &inner.status_item, snap.icon_state, warning);
@@ -606,9 +660,45 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
             false,
         ));
     }
-    if let Some(local_warn) = &snap.local_warning {
+    if let Some(step) = snap.local_setup_status.running_label() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&make_header(
+            mtm,
+            &format!("⏳ Setting up Local Mode: {step}"),
+        ));
+        menu.addItem(&make_item(
+            mtm,
+            "Cancel Local Setup",
+            "",
+            TAG_CANCEL_LOCAL_SETUP,
+            t,
+            true,
+            false,
+        ));
+    } else if let Some(err) = snap.local_setup_status.failed_label() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&make_header(mtm, &format!("⚠ {err}")));
+        menu.addItem(&make_item(
+            mtm,
+            "Retry Local Mode Setup",
+            "",
+            TAG_RETRY_LOCAL_SETUP,
+            t,
+            true,
+            false,
+        ));
+    } else if let Some(local_warn) = &snap.local_warning {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&make_header(mtm, &format!("⚠ {local_warn}")));
+        menu.addItem(&make_item(
+            mtm,
+            "Set Up Local Mode Now",
+            "",
+            TAG_RETRY_LOCAL_SETUP,
+            t,
+            true,
+            false,
+        ));
     }
     if !snap.permissions_ok {
         menu.addItem(&make_item(
@@ -1181,6 +1271,18 @@ pub fn prompt_record_shortcut_on_main(
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
 
+        if !permissions::check_accessibility() {
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str("Accessibility Permission Required"));
+            alert.setInformativeText(&NSString::from_str(
+                "Grant Accessibility permission to Vibo before recording a custom global shortcut.",
+            ));
+            alert.addButtonWithTitle(&NSString::from_str("OK"));
+            let _ = alert.runModal();
+            on_captured(None);
+            return;
+        }
+
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str("Record New Shortcut"));
         alert.setInformativeText(&NSString::from_str(&format!(
@@ -1201,26 +1303,44 @@ pub fn prompt_record_shortcut_on_main(
         preview_label.setStringValue(&NSString::from_str("Listening for keys…"));
         alert.setAccessoryView(Some(&preview_label));
 
+        CAPTURE_PREVIEW.with(|slot| *slot.borrow_mut() = Some(preview_label));
+
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (result_tx, result_rx) = mpsc::channel::<Option<String>>();
+        let modal_active = Arc::new(AtomicBool::new(true));
+        let modal_active_bg = Arc::clone(&modal_active);
 
-        // Capture in background thread; stop the modal automatically when a combo commits.
+        // Capture in background thread; update live preview and stop the modal on commit/cancel.
         std::thread::spawn(move || {
-            let captured = hotkeys::capture_shortcut_blocking(stop_rx, |preview| {
+            let captured = match hotkeys::capture_shortcut_blocking(stop_rx, |preview| {
                 let formatted = settings::format_shortcut_display(preview);
-                tracing::debug!(preview = %formatted, "Shortcut capture preview");
-            })
-            .ok()
-            .flatten();
+                DispatchQueue::main().exec_async(move || {
+                    CAPTURE_PREVIEW.with(|slot| {
+                        if let Some(label) = slot.borrow().as_ref() {
+                            label.setStringValue(&NSString::from_str(&formatted));
+                        }
+                    });
+                });
+            }) {
+                Ok(cap) => cap,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Shortcut capture failed");
+                    None
+                }
+            };
             let _ = result_tx.send(captured);
-            DispatchQueue::main().exec_async(|| {
-                if let Some(mtm) = MainThreadMarker::new() {
+            DispatchQueue::main().exec_async(move || {
+                if modal_active_bg.swap(false, Ordering::AcqRel)
+                    && let Some(mtm) = MainThreadMarker::new()
+                {
                     NSApplication::sharedApplication(mtm).abortModal();
                 }
             });
         });
 
         let _ = alert.runModal();
+        modal_active.store(false, Ordering::Release);
+        CAPTURE_PREVIEW.with(|slot| *slot.borrow_mut() = None);
         let _ = stop_tx.send(());
         let captured = result_rx.try_recv().ok().flatten();
         on_captured(captured);

@@ -7,9 +7,10 @@
 //! - Polishing (`284 × 62 pt`): spinning `NSProgressIndicator` + `"Polishing…"` + cancel `×`
 //! - Notice (`310 × 44 pt`): compact error/warning pill auto-dismissed after 4 seconds
 
+use crate::audio::capture::VISUALIZER_BUCKETS;
 use crate::settings::OverlayPosition;
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{
@@ -37,7 +38,7 @@ const NOTICE_HEIGHT: CGFloat = 44.0;
 
 const TOP_OFFSET: CGFloat = 46.0;
 const BOTTOM_OFFSET: CGFloat = 16.0;
-const WAVE_BARS: usize = 9;
+const WAVE_BARS: usize = VISUALIZER_BUCKETS;
 const NOTICE_HOLD: Duration = Duration::from_secs(4);
 const NS_STATUS_WINDOW_LEVEL: isize = 25;
 
@@ -340,6 +341,14 @@ impl ViboOverlayActionTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayMode {
+    Hidden,
+    Listening,
+    Polishing,
+    Notice,
+}
+
 struct OverlayInner {
     panel: Retained<NSPanel>,
     surface: Retained<ViboOverlaySurfaceView>,
@@ -350,7 +359,7 @@ struct OverlayInner {
     cancel_btn: Retained<NSButton>,
     _action_target: Retained<ViboOverlayActionTarget>,
     position: OverlayPosition,
-    notice_mode: bool,
+    mode: OverlayMode,
 }
 
 thread_local! {
@@ -543,7 +552,7 @@ pub fn init_on_main(mtm: MainThreadMarker, on_cancel: Arc<dyn Fn() + Send + Sync
             cancel_btn,
             _action_target: action_target,
             position: OverlayPosition::Bottom,
-            notice_mode: false,
+            mode: OverlayMode::Hidden,
         });
     });
 }
@@ -589,7 +598,7 @@ fn layout_subviews(inner: &OverlayInner, w: CGFloat, h: CGFloat) {
     inner.surface.setFrame(full);
     inner.surface.setNeedsDisplay(true);
 
-    if inner.notice_mode {
+    if inner.mode == OverlayMode::Notice {
         inner.mic_label.setHidden(true);
         inner.waveform.setHidden(true);
         inner.spinner.setHidden(true);
@@ -634,8 +643,11 @@ fn apply_frame(mtm: MainThreadMarker, inner: &OverlayInner, w: CGFloat, h: CGFlo
 }
 
 pub fn show_listening(mic_name: String, position: OverlayPosition) {
-    OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
+    let generation = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     DispatchQueue::main().exec_async(move || {
+        if OVERLAY_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -643,7 +655,7 @@ pub fn show_listening(mic_name: String, position: OverlayPosition) {
             let mut borrow = slot.borrow_mut();
             let Some(inner) = borrow.as_mut() else { return };
             inner.position = position;
-            inner.notice_mode = false;
+            inner.mode = OverlayMode::Listening;
             inner.surface.set_accent(SurfaceAccent::WarmingUp);
 
             inner
@@ -669,7 +681,9 @@ pub fn show_listening(mic_name: String, position: OverlayPosition) {
 pub fn mark_capture_ready() {
     DispatchQueue::main().exec_async(|| {
         OVERLAY.with(|slot| {
-            if let Some(inner) = slot.borrow().as_ref() {
+            if let Some(inner) = slot.borrow().as_ref()
+                && inner.mode == OverlayMode::Listening
+            {
                 inner.surface.set_accent(SurfaceAccent::Listening);
                 inner.waveform.set_ready(true);
             }
@@ -681,7 +695,7 @@ pub fn update_levels(levels: Vec<f32>) {
     DispatchQueue::main().exec_async(move || {
         OVERLAY.with(|slot| {
             if let Some(inner) = slot.borrow().as_ref()
-                && !inner.notice_mode
+                && inner.mode == OverlayMode::Listening
                 && !inner.waveform.isHidden()
             {
                 inner.waveform.update_levels(&levels);
@@ -693,11 +707,12 @@ pub fn update_levels(levels: Vec<f32>) {
 pub fn show_polishing() {
     DispatchQueue::main().exec_async(|| {
         OVERLAY.with(|slot| {
-            let borrow = slot.borrow();
-            let Some(inner) = borrow.as_ref() else { return };
-            if inner.notice_mode {
+            let mut borrow = slot.borrow_mut();
+            let Some(inner) = borrow.as_mut() else { return };
+            if inner.mode != OverlayMode::Listening {
                 return;
             }
+            inner.mode = OverlayMode::Polishing;
             inner.surface.set_accent(SurfaceAccent::Polishing);
             inner.waveform.setHidden(true);
             inner.spinner.setHidden(false);
@@ -718,6 +733,9 @@ pub fn show_polishing() {
 pub fn show_notice(message: String, kind: NoticeKind, position: OverlayPosition) {
     let generation = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     DispatchQueue::main().exec_async(move || {
+        if OVERLAY_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -725,7 +743,7 @@ pub fn show_notice(message: String, kind: NoticeKind, position: OverlayPosition)
             let mut borrow = slot.borrow_mut();
             let Some(inner) = borrow.as_mut() else { return };
             inner.position = position;
-            inner.notice_mode = true;
+            inner.mode = OverlayMode::Notice;
             unsafe { inner.spinner.stopAnimation(None) };
 
             let (prefix, accent, color) = match kind {
@@ -751,23 +769,27 @@ pub fn show_notice(message: String, kind: NoticeKind, position: OverlayPosition)
         });
     });
 
-    std::thread::spawn(move || {
-        std::thread::sleep(NOTICE_HOLD);
-        if OVERLAY_GEN.load(Ordering::SeqCst) == generation {
-            hide();
-        }
-    });
+    if let Ok(when) = DispatchTime::try_from(NOTICE_HOLD) {
+        let _ = DispatchQueue::main().after(when, move || {
+            if OVERLAY_GEN.load(Ordering::SeqCst) == generation {
+                hide();
+            }
+        });
+    }
 }
 
 pub fn hide() {
-    OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
-    DispatchQueue::main().exec_async(|| {
+    let generation = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    DispatchQueue::main().exec_async(move || {
+        if OVERLAY_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
         OVERLAY.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(inner) = borrow.as_mut() else { return };
             unsafe { inner.spinner.stopAnimation(None) };
             inner.panel.orderOut(None);
-            inner.notice_mode = false;
+            inner.mode = OverlayMode::Hidden;
         });
     });
 }

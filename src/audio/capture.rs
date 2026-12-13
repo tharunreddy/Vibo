@@ -49,7 +49,7 @@ fn detach_stream_drop(stream: Stream) {
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 const RESAMPLER_CHUNK_FRAMES: usize = 512;
 const VISUALIZER_WINDOW: usize = 512;
-const VISUALIZER_BUCKETS: usize = 16;
+pub const VISUALIZER_BUCKETS: usize = 9;
 const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
 
 pub type AudioCallback = Arc<dyn Fn(&[f32]) + Send + Sync + 'static>;
@@ -102,6 +102,7 @@ fn select_input_device(preferred: Option<&str>) -> Result<(Device, String)> {
 pub struct CaptureSummary {
     pub samples_16k: usize,
     pub input_silent: bool,
+    pub stream_failed: bool,
     pub mic_ready_ms: Option<f64>,
 }
 
@@ -209,11 +210,19 @@ impl ActiveCapture {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let stream_failed_consumer = Arc::clone(&stream_failed);
         let consumer_thread = thread::Builder::new()
             .name("vibo-audio-consumer".into())
             .spawn(move || {
                 run_consumer(
-                    consumer, input_rate, started_at, stop_clone, on_audio, on_levels, on_ready,
+                    consumer,
+                    input_rate,
+                    started_at,
+                    stop_clone,
+                    stream_failed_consumer,
+                    on_audio,
+                    on_levels,
+                    on_ready,
                 )
             })
             .map_err(|e| anyhow!("Failed to spawn audio consumer thread: {e}"))?;
@@ -246,6 +255,7 @@ impl ActiveCapture {
             .unwrap_or(CaptureSummary {
                 samples_16k: 0,
                 input_silent: false,
+                stream_failed: false,
                 mic_ready_ms: None,
             });
         if let Some(stream) = self.stream.take() {
@@ -365,10 +375,13 @@ impl StreamingResampler {
         let mut offset = 0;
         let step_in = stage.resampler.input_frames_next();
         while stage.pending.len() - offset >= step_in {
-            if let Ok(taken) = stage.step(offset, None, out) {
-                offset += taken;
-            } else {
-                break;
+            match stage.step(offset, None, out) {
+                Ok(taken) => offset += taken,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Audio resampler step failed; dropping pending frames");
+                    stage.pending.clear();
+                    return;
+                }
             }
         }
         if offset > 0 {
@@ -414,11 +427,13 @@ impl ResampleStage {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_consumer(
     mut consumer: Consumer<f32>,
     input_rate: u32,
     started_at: Instant,
     stop_flag: Arc<AtomicBool>,
+    stream_failed: Arc<AtomicBool>,
     on_audio: AudioCallback,
     on_levels: LevelCallback,
     on_ready: ReadyCallback,
@@ -430,6 +445,7 @@ fn run_consumer(
             return CaptureSummary {
                 samples_16k: 0,
                 input_silent: false,
+                stream_failed: true,
                 mic_ready_ms: None,
             };
         }
@@ -501,6 +517,7 @@ fn run_consumer(
     CaptureSummary {
         samples_16k,
         input_silent: saw_any_audio && !heard_non_zero,
+        stream_failed: stream_failed.load(Ordering::Acquire),
         mic_ready_ms,
     }
 }

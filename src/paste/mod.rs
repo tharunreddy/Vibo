@@ -12,14 +12,12 @@ use std::time::{Duration, Instant};
 
 pub const QUIET_PERIOD: Duration = Duration::from_millis(200);
 pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(8);
-pub const FAILED_INJECTION_TIMEOUT: Duration = Duration::from_millis(500);
 pub const CHORD_HOLD_MS: u64 = 60;
 
 #[derive(Debug)]
 pub(crate) struct TxState {
     pub published_at: Instant,
     pub injected_at: Option<Instant>,
-    pub injection_failed: bool,
     pub receipts: Vec<Instant>,
     pub ownership_lost: bool,
     pub cancelled: bool,
@@ -31,7 +29,6 @@ impl TxState {
         Self {
             published_at: Instant::now(),
             injected_at: None,
-            injection_failed: false,
             receipts: Vec::new(),
             ownership_lost: false,
             cancelled: false,
@@ -78,12 +75,7 @@ pub(crate) fn evaluate(state: &TxState, now: Instant) -> WaitDecision {
     {
         return WaitDecision::Finish;
     }
-    let deadline = if state.injection_failed {
-        FAILED_INJECTION_TIMEOUT
-    } else {
-        RESTORE_TIMEOUT
-    };
-    if now.duration_since(state.published_at) >= deadline {
+    if now.duration_since(state.published_at) >= RESTORE_TIMEOUT {
         return WaitDecision::Finish;
     }
     WaitDecision::KeepWaiting

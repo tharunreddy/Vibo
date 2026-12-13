@@ -44,8 +44,7 @@ Switch engines anytime from the menu bar (**Engine** submenu). Smart Mode post-p
 ### Local Mode
 - **Apple Silicon MacBook / Mac with enough RAM (preferably 48 GB+ unified memory)**
 - **macOS 26+** with Swift 6+ (`cohere-metal` uses Metal 4 tensor ops)
-- [**Kapitsa**](https://github.com/nace-ai/kapitsa) installed via Homebrew (`brew install nace-ai/tap/kapitsa`) with a downloaded model (default: `qwen3.6-35b-a3b`)
-- One-time Cohere Transcribe 2.0 Nano weight export (~871 MB stored in `~/.cache/cohere-metal/nano`)
+- [**Homebrew**](https://brew.sh) and `python3` (Vibo automatically installs [**Kapitsa**](https://github.com/nace-ai/kapitsa), pulls the default LLM model, and exports the Cohere Transcribe 2.0 Nano Metal weights the first time you select Local Mode)
 
 ---
 
@@ -72,17 +71,12 @@ This builds the Rust release binary (and on Apple Silicon, the bundled `vibo-coh
 > **Google AI Pro subscribers** receive **$10/month** in Google Cloud & Gemini API credits through the [Google Developer Program](https://developers.google.com/program), which apply to your paid Gemini API key. See [how to claim monthly AI plan credits in Google AI Studio](https://aistudio.google.com/docs/google-ai-plans#claim-api-credits).
 
 #### Option B: Local Mode (Requires Apple Silicon + Preferably 48 GB+ RAM)
-1. Install **Kapitsa** and download the default post-processing model:
-   ```bash
-   brew install nace-ai/tap/kapitsa
-   kapitsa pull qwen3.6-35b-a3b
-   ```
-2. Export the **Cohere Transcribe 2.0 Nano** Metal weights (one-time, ~871 MB):
-   ```bash
-   ./scripts/setup-cohere-metal-model.sh
-   ```
-3. In the Vibo menu bar, select **Engine → Local — Cohere Metal + Kapitsa**.
-   - Vibo automatically connects to an already-running Kapitsa server on port `13122` (sharing it without duplicating GPU memory) or manages its own sidecar with clean teardown on mode switch or quit.
+1. Click the **Vibo** icon in the menu bar and select **Engine → Local — Cohere Metal + Kapitsa**.
+2. On first use, Vibo automatically handles the entire setup in the background (progress is shown in the menu bar, and switching back to Cloud Mode cancels it cleanly):
+   - Exports **Cohere Transcribe 2.0 Nano** Metal weights (~871 MB to `~/.cache/cohere-metal/nano`) from the pinned `cohere-metal` revision.
+   - Installs **Kapitsa** via Homebrew (`brew install nace-ai/tap/kapitsa`) if not already installed.
+   - Downloads the default post-processing model (`qwen3.6-35b-a3b`) if not already present.
+   - Reuses an already-running Kapitsa server on port `13122` when compatible, or manages its own sidecar with clean teardown on mode switch or quit.
 
 ### 3. Grant Permissions
 

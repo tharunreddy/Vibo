@@ -8,15 +8,17 @@
 //! - Pre-warmed `StandbyPool` with 45s overlapped TTL rotation, 20s pings, peer-close recovery & instant claim (`standby_hit`)
 
 use crate::asr::ws_session::{
-    CONNECTION_TIMEOUT, ConnectError, ConnectedSession, ProtocolEvent, Socket, VerifiedConnection,
-    WsProtocol, WsStreamSession, connect_with_retry, is_retryable_ws_error, redact,
+    ConnectError, ConnectedSession, ProtocolEvent, Socket, WsProtocol, WsStreamSession,
+    connect_with_retry, is_retryable_ws_error, redact,
 };
 use crate::asr::{AsrProvider, AsrSession, TextCallback};
+use crate::local::post_process::is_loopback;
 use crate::settings::{self, DEFAULT_GEMINI_LIVE_ENDPOINT, Settings};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,49 +57,43 @@ const STANDBY_PING_INTERVAL: Duration = Duration::from_secs(20);
 const STANDBY_MIN_ROTATE_AGE: Duration = Duration::from_secs(5);
 const STANDBY_ROTATE_BACKOFF: Duration = Duration::from_secs(1);
 const STANDBY_ACTIVITY_START_TIMEOUT: Duration = Duration::from_secs(2);
+const STANDBY_CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
 const PCM_MIME_TYPE: &str = "audio/pcm;rate=16000";
 
-static VERIFIED_CONNECTION: VerifiedConnection = VerifiedConnection::new();
 static STANDBY: OnceLock<Arc<StandbyPool>> = OnceLock::new();
 
 fn standby_pool() -> &'static Arc<StandbyPool> {
     STANDBY.get_or_init(|| Arc::new(StandbyPool::new()))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TranscriptionMode {
-    #[default]
-    Smart,
-}
-
-impl TranscriptionMode {
-    pub fn as_api_str(self) -> &'static str {
-        match self {
-            Self::Smart => "SMART",
-        }
-    }
-
-    pub fn as_label(self) -> &'static str {
-        match self {
-            Self::Smart => "smart",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GeminiSessionConfig {
-    pub mode: TranscriptionMode,
     /// Optional BCP-47 hints. Empty = automatic 88-language detection & code-switching.
     pub language_codes: Vec<String>,
     pub custom_vocabulary: Vec<String>,
 }
 
 /// Concrete [`AsrProvider`] backed by `gemini-transcribe-live-1`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GeminiLiveProvider {
     endpoint: String,
     api_key: String,
     config: GeminiSessionConfig,
+}
+
+impl fmt::Debug for GeminiLiveProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = if self.api_key.trim().is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("GeminiLiveProvider")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &redacted)
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl GeminiLiveProvider {
@@ -116,7 +112,6 @@ impl GeminiLiveProvider {
             endpoint: settings.effective_live_endpoint().to_string(),
             api_key: settings.effective_api_key(),
             config: GeminiSessionConfig {
-                mode: TranscriptionMode::Smart,
                 language_codes,
                 custom_vocabulary,
             },
@@ -134,7 +129,7 @@ impl AsrProvider for GeminiLiveProvider {
     }
 
     fn mode_label(&self) -> &'static str {
-        self.config.mode.as_label()
+        "smart"
     }
 
     fn start_session(
@@ -177,18 +172,22 @@ fn normalize_endpoint(endpoint: &str) -> &str {
 
 fn validate_endpoint(endpoint: &str) -> Result<Url, String> {
     let url = Url::parse(endpoint).map_err(|e| format!("Invalid Gemini Live endpoint: {e}"))?;
-    if !matches!(url.scheme(), "ws" | "wss") {
-        return Err(format!(
-            "Invalid Gemini Live endpoint scheme '{}': expected ws or wss",
-            url.scheme()
-        ));
+    match url.scheme() {
+        "wss" => Ok(url),
+        "ws" if is_loopback(endpoint) => Ok(url),
+        "ws" => Err(
+            "Cleartext ws:// Gemini Live endpoints are only allowed for loopback hosts; use wss://"
+                .to_string(),
+        ),
+        other => Err(format!(
+            "Invalid Gemini Live endpoint scheme '{other}': expected wss (or ws for loopback)"
+        )),
     }
-    Ok(url)
 }
 
 fn setup_message(config: &GeminiSessionConfig) -> Value {
     let mut transcription = json!({
-        "mode": config.mode.as_api_str(),
+        "mode": "SMART",
     });
     if !config.language_codes.is_empty() {
         transcription["languageCodes"] = json!(config.language_codes);
@@ -253,11 +252,6 @@ fn format_json_error(code: Option<u64>, status: Option<&str>, message: &str) -> 
         (None, Some(status)) => format!("Gemini Live error ({status}): {message}"),
         (None, None) => format!("Gemini Live error: {message}"),
     }
-}
-
-fn is_auth_error(code: Option<u64>, status: Option<&str>) -> bool {
-    matches!(code, Some(401 | 403))
-        || matches!(status, Some("UNAUTHENTICATED" | "PERMISSION_DENIED"))
 }
 
 fn format_close_error(frame: Option<CloseFrame>) -> (String, bool) {
@@ -346,7 +340,7 @@ async fn connect_and_setup(
         .any(|(key, _)| key == "key" || key == "access_token");
     let setup_payload = setup_message(config).to_string();
 
-    let result = connect_with_retry(
+    connect_with_retry(
         GeminiProtocol::NAME,
         trimmed_secret,
         "Gemini Live connection timed out after 10 seconds",
@@ -447,12 +441,7 @@ async fn connect_and_setup(
             }
         },
     )
-    .await;
-
-    if result.is_err() {
-        VERIFIED_CONNECTION.forget(base_endpoint, trimmed_secret);
-    }
-    result
+    .await
 }
 
 fn append_utterance(target: &mut String, utterance: &str) {
@@ -472,32 +461,21 @@ fn combine_utterances(final_text: &str, interim: &str) -> String {
     combined
 }
 
+#[derive(Default)]
 struct GeminiProtocol {
-    credentials: (String, String),
-    mode: TranscriptionMode,
     final_text: String,
     received_final: bool,
     last_partial: String,
 }
 
 impl GeminiProtocol {
-    fn new(credentials: (String, String), mode: TranscriptionMode) -> Self {
-        Self {
-            credentials,
-            mode,
-            final_text: String::new(),
-            received_final: false,
-            last_partial: String::new(),
-        }
+    fn new() -> Self {
+        Self::default()
     }
 
     fn apply_final_transcription(&mut self, text: &str) {
-        match self.mode {
-            // In SMART mode, Gemini sends the cumulative rewritten session transcript.
-            TranscriptionMode::Smart => {
-                self.final_text = text.trim().to_string();
-            }
-        }
+        // In SMART mode, Gemini sends the cumulative rewritten session transcript.
+        self.final_text = text.trim().to_string();
     }
 
     fn resolve_final_transcript(&mut self) -> String {
@@ -553,9 +531,6 @@ impl WsProtocol for GeminiProtocol {
         let event: Value = serde_json::from_str(text)
             .map_err(|e| format!("Invalid Gemini Live response JSON: {e}"))?;
         if let Some((code, status, message)) = extract_json_error(&event) {
-            if is_auth_error(code, status) {
-                VERIFIED_CONNECTION.forget(&self.credentials.0, &self.credentials.1);
-            }
             return Err(format_json_error(code, status, &message));
         }
         if let Some(go_away) = event.get("goAway").filter(|v| !v.is_null()) {
@@ -662,9 +637,6 @@ impl WsProtocol for GeminiProtocol {
         let frame =
             frame.ok_or_else(|| "Gemini Live closed without a completion status".to_string())?;
         if frame.code != CloseCode::Normal {
-            if frame.code == CloseCode::Policy {
-                VERIFIED_CONNECTION.forget(&self.credentials.0, &self.credentials.1);
-            }
             return Err(if frame.reason.is_empty() {
                 format!("Gemini Live closed with code {}", u16::from(frame.code))
             } else {
@@ -685,11 +657,21 @@ impl WsProtocol for GeminiProtocol {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct StandbyKey {
     endpoint: String,
     secret: String,
     config: GeminiSessionConfig,
+}
+
+impl fmt::Debug for StandbyKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandbyKey")
+            .field("endpoint", &self.endpoint)
+            .field("secret", &"[REDACTED]")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl StandbyKey {
@@ -846,7 +828,7 @@ impl StandbyPool {
         {
             return None;
         }
-        match tokio::time::timeout(CONNECTION_TIMEOUT, reply_rx).await {
+        match tokio::time::timeout(STANDBY_CLAIM_TIMEOUT, reply_rx).await {
             Ok(Ok(socket)) => socket,
             _ => None,
         }
@@ -953,7 +935,6 @@ async fn run_standby_keeper(
                 if let Some((old_sock, _)) = overlap.take() {
                     spawn_graceful_close(old_sock);
                 }
-                VERIFIED_CONNECTION.record(&key.endpoint, &key.secret, true);
                 tracing::debug!(
                     elapsed_ms = connect_start.elapsed().as_millis() as u64,
                     "Gemini Live standby socket ready"
@@ -1033,9 +1014,6 @@ async fn run_standby_keeper(
                             && let Ok(payload) = serde_json::from_str::<Value>(text)
                         {
                             if let Some((code, status, err_msg)) = extract_json_error(&payload) {
-                                if is_auth_error(code, status) {
-                                    VERIFIED_CONNECTION.forget(&key.endpoint, &key.secret);
-                                }
                                 tracing::warn!(
                                     error = %redact(format_json_error(code, status, &err_msg), &key.secret),
                                     "Gemini Live standby received error"
@@ -1196,13 +1174,11 @@ fn start_session_with_pool(
 
     Ok(WsStreamSession::spawn(
         async move {
-            let mode = config.mode;
             let (socket, standby_hit) =
                 claim_or_connect(&pool, &endpoint, &connect_secret, &config).await?;
-            let credentials = (normalize_endpoint(&endpoint).to_string(), connect_secret);
             Ok(ConnectedSession {
                 socket,
-                protocol: GeminiProtocol::new(credentials, mode),
+                protocol: GeminiProtocol::new(),
                 standby_hit,
             })
         },
@@ -1218,7 +1194,6 @@ pub async fn test_gemini_connection(endpoint: &str, secret: &str) -> Result<u64,
     let result = connect_and_setup(endpoint, secret, &config, false)
         .await
         .map_err(|error| redact(error, secret));
-    VERIFIED_CONNECTION.record(normalize_endpoint(endpoint), secret, result.is_ok());
     if result.is_err() {
         standby_pool().clear_if_matches_credentials(endpoint, secret);
     }
@@ -1275,7 +1250,6 @@ mod tests {
         assert!(cfg.get("customVocabulary").is_none());
 
         let with_hints = setup_message(&GeminiSessionConfig {
-            mode: TranscriptionMode::Smart,
             language_codes: vec!["en-US".into()],
             custom_vocabulary: vec!["Vibo".into()],
         });
@@ -1520,10 +1494,7 @@ mod tests {
             GeminiProtocol::NO_SPEECH_FINALIZE_TIMEOUT,
             Some(GEMINI_NO_SPEECH_FINALIZE_TIMEOUT)
         );
-        let mut proto = GeminiProtocol::new(
-            ("wss://example".into(), "k".into()),
-            TranscriptionMode::Smart,
-        );
+        let mut proto = GeminiProtocol::new();
         assert!(!proto.has_transcript());
 
         // Ignored frame after activityEnd keeps has_transcript == false.
@@ -1544,10 +1515,7 @@ mod tests {
 
     #[test]
     fn activity_end_falls_back_to_interim_when_smart_mode_omits_final() {
-        let mut proto = GeminiProtocol::new(
-            ("wss://example".into(), "k".into()),
-            TranscriptionMode::Smart,
-        );
+        let mut proto = GeminiProtocol::new();
 
         let ev = proto
             .on_text(
@@ -1578,10 +1546,7 @@ mod tests {
 
     #[test]
     fn activity_end_without_speech_or_server_content_resolves_empty() {
-        let mut proto = GeminiProtocol::new(
-            ("wss://example".into(), "k".into()),
-            TranscriptionMode::Smart,
-        );
+        let mut proto = GeminiProtocol::new();
         let ev = proto
             .on_text(
                 r#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"1s"}}"#,
@@ -1590,10 +1555,7 @@ mod tests {
             .unwrap();
         assert_eq!(ev, ProtocolEvent::Final(String::new()));
 
-        let mut proto_no_sc = GeminiProtocol::new(
-            ("wss://example".into(), "k".into()),
-            TranscriptionMode::Smart,
-        );
+        let mut proto_no_sc = GeminiProtocol::new();
         proto_no_sc
             .on_text(
                 r#"{"serverContent":{"interimInputTranscription":{"text":"Scratch that."}}}"#,
@@ -1670,5 +1632,20 @@ mod tests {
             stop_at.elapsed() < Duration::from_secs(2),
             "should resolve on ACTIVITY_END instead of hanging until finalize timeout"
         );
+    }
+
+    #[test]
+    fn rejects_remote_cleartext_ws_and_redacts_query_keys() {
+        assert!(validate_endpoint("wss://generativelanguage.googleapis.com/ws").is_ok());
+        assert!(validate_endpoint("ws://127.0.0.1:8080/ws").is_ok());
+        assert!(validate_endpoint("ws://localhost:9000/ws").is_ok());
+        assert!(validate_endpoint("ws://example.com/ws").is_err());
+
+        let msg = redact(
+            "Failed connecting to wss://host/ws?key=AIzaSecret123&foo=bar".into(),
+            "other-secret",
+        );
+        assert!(!msg.contains("AIzaSecret123"));
+        assert!(msg.contains("key=[REDACTED]&foo=bar"));
     }
 }

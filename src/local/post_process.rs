@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_ERROR_BODY_CHARS: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct PostProcessResult {
@@ -91,27 +92,49 @@ pub(crate) fn is_loopback(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Pair of lazily-initialized pooled HTTP clients: one bypassing system proxies for
+/// loopback endpoints and one honoring system proxies for remote endpoints.
+pub(crate) struct HttpClientPair {
+    direct: OnceLock<reqwest::Client>,
+    proxied: OnceLock<reqwest::Client>,
+}
+
+impl HttpClientPair {
+    pub(crate) const fn new() -> Self {
+        Self {
+            direct: OnceLock::new(),
+            proxied: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn get_or_build(
+        &self,
+        base_url: &str,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<&reqwest::Client, String> {
+        let direct = is_loopback(base_url);
+        let slot = if direct { &self.direct } else { &self.proxied };
+        if let Some(client) = slot.get() {
+            return Ok(client);
+        }
+        let mut builder = configure(reqwest::Client::builder());
+        if direct {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("Failed to build Kapitsa HTTP client: {e}"))?;
+        Ok(slot.get_or_init(|| client))
+    }
+}
+
 fn shared_client(base_url: &str) -> Result<&'static reqwest::Client, String> {
-    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
-    static PROXIED: OnceLock<reqwest::Client> = OnceLock::new();
-
-    let direct = is_loopback(base_url);
-    let slot = if direct { &DIRECT } else { &PROXIED };
-    if let Some(client) = slot.get() {
-        return Ok(client);
-    }
-
-    let mut builder = reqwest::Client::builder()
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .tcp_keepalive(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(10));
-    if direct {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|e| format!("Failed to build Kapitsa HTTP client: {e}"))?;
-    Ok(slot.get_or_init(|| client))
+    static CLIENTS: HttpClientPair = HttpClientPair::new();
+    CLIENTS.get_or_build(base_url, |b| {
+        b.pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .tcp_keepalive(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(10))
+    })
 }
 
 fn default_headers() -> HeaderMap {
@@ -168,9 +191,8 @@ pub async fn post_process(
         )
     })??;
 
-    let cleaned = strip_invisible_chars(strip_think_block(&result))
-        .trim()
-        .to_string();
+    let without_invisible = strip_invisible_chars(&result);
+    let cleaned = strip_think_block(&without_invisible).trim().to_string();
     if cleaned.is_empty() {
         return Err("Kapitsa post-processing returned an empty response".to_string());
     }
@@ -243,8 +265,13 @@ async fn send_request(
     }
 
     if !status.is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        return Err(format!("Kapitsa request failed ({status}): {error_text}"));
+        let raw_error = response.text().await.unwrap_or_default();
+        let truncated: String = raw_error
+            .trim()
+            .chars()
+            .take(MAX_ERROR_BODY_CHARS)
+            .collect();
+        return Err(format!("Kapitsa request failed ({status}): {truncated}"));
     }
 
     let completion: ChatCompletionResponse = response
@@ -311,6 +338,8 @@ mod tests {
             strip_invisible_chars("Hello\u{200B} \u{FEFF}world\u{200D}!"),
             "Hello world!"
         );
+        let bom_think = strip_invisible_chars("\u{FEFF}<think>hidden</think>Visible.");
+        assert_eq!(strip_think_block(&bom_think), "Visible.");
     }
 
     #[tokio::test]

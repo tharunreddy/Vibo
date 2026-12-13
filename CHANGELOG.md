@@ -2,6 +2,17 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.0.2] - 2026-12-13
+
+### Security, Safety & Correctness Hardening
+
+- **FFI soundness & macOS permissions** — Fixed `AXIsProcessTrusted` / `AXIsProcessTrustedWithOptions` extern return types from `bool` to `u8` (`!= 0`), enforced `Send + Sync` on `request_microphone` completion callbacks invoked from AVFoundation background queues, and replaced `open` subprocess spawns with `NSWorkspace::openURL` to eliminate zombie processes.
+- **Secret handling & transport security** — Created `settings.json` temp files atomically with `0600` permissions (eliminating the `0644` TOCTOU window) and `sync_all()`, avoided overwriting `settings.json` on non-`NotFound` read errors, redacted secrets in `Debug` impls (`Settings`, `GeminiLiveProvider`, `StandbyKey`) and URL query parameters (`key=`, `access_token=`), and restricted cleartext `ws://` Gemini Live endpoints to loopback hosts only.
+- **Reliable clipboard paste & full representation preservation** — Restored the previous clipboard immediately if `Cmd+V` event injection fails, upgraded clipboard snapshotting/restoration to full `NSPasteboardItem` multi-representation fidelity (preserving Finder files, RTF, HTML, and images up to 64 MiB), switched synthetic `Cmd+V` to `CGEventSourceStateID::Private` to avoid modifier collisions, eliminated `unsafe impl Send for MacPending`, and guarded `paste_on_main_sync` against main-thread deadlocks.
+- **Dictation state machine & shutdown lifecycle** — Added a `Starting` session phase to close the `HoldOrToggle` startup lock-gap and early-`on_error` races, replaced `Span::enter()` across `.await` with `.instrument(span)`, added warmup epochs and early `spawn_gen` checks to prevent `Local` → `Cloud` Kapitsa leaks, and explicitly flushed `tracing` `WorkerGuard` logs before `NSApplication::terminate:`.
+- **UI, audio & local helper hardening** — Fixed the 16-vs-9 FFT waveform bucket mismatch so all 9 bars span 400–4,000 Hz, wired up CoreAudio disconnect detection and resampler error recovery, cached `NSSound` chimes, fixed live shortcut capture preview/modal races and channel disconnect handling, deferred tray menu rebuilds while open, offloaded `transcriptions.jsonl` stats loading off the macOS main thread with a persistent telemetry writer, replaced sleeping overlay threads with GCD `DispatchQueue::after`, capped local PCM buffers and sidecar log sizes (`0600`, 5 MiB), added PID bounds checks and `kapitsa list` timeouts, sanitized non-finite floats and framing errors in `HelperMain.swift`, and removed dead state (`VerifiedConnection`, `noise_floor`, `TranscriptionMode`).
+- **Build & setup scripts** — Replaced deprecated `codesign --deep` with explicit helper signing, added `--keep-permissions` to `scripts/install-macos.sh`, and staged `scripts/setup-cohere-metal-model.sh` exports atomically.
+
 ## [1.0.1] - 2026-12-13
 
 ### Reliability & Bug Fixes

@@ -11,8 +11,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
@@ -27,6 +27,27 @@ const MAX_ROTATED_LOG_FILES: usize = 7;
 static NEXT_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_LATENCY: Mutex<Option<LastLatencySummary>> = Mutex::new(None);
 static WORD_STATS: Mutex<WordStatsCache> = Mutex::new(WordStatsCache::new());
+static WORD_STATS_REFRESHING: AtomicBool = AtomicBool::new(false);
+static JSONL_WRITER: OnceLock<mpsc::Sender<(PathBuf, DictationRecord)>> = OnceLock::new();
+
+fn jsonl_writer_tx() -> &'static mpsc::Sender<(PathBuf, DictationRecord)> {
+    JSONL_WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(PathBuf, DictationRecord)>();
+        let _ = std::thread::Builder::new()
+            .name("vibo-telemetry-writer".into())
+            .spawn(move || {
+                while let Ok((path, record)) = rx.recv() {
+                    if let Err(err) = append_jsonl(&path, &record) {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to append transcription latency record"
+                        );
+                    }
+                }
+            });
+        tx
+    })
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WordStats {
@@ -108,10 +129,17 @@ pub fn load_word_stats_from_jsonl(path: &Path, today: Date, tz: &TimeZone) -> Wo
     };
 
     let mut stats = WordStats::default();
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            break;
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    loop {
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let Ok(line) = std::str::from_utf8(&raw_line) else {
+            continue;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -133,16 +161,56 @@ pub fn load_word_stats_from_jsonl(path: &Path, today: Date, tz: &TimeZone) -> Wo
     stats
 }
 
-/// Returns today's (local calendar day) and all-time transcribed word counts.
-///
-/// Backed by an in-memory cache seeded from `transcriptions.jsonl`, automatically
-/// rolling over when the local calendar date changes.
-pub fn word_stats() -> WordStats {
+/// Refreshes the in-memory word stats cache from `transcriptions.jsonl` off the UI thread.
+pub fn refresh_word_stats_blocking() {
     let (tz, today) = current_local_tz_and_date();
     let path = jsonl_path();
+    let stats = load_word_stats_from_jsonl(&path, today, &tz);
     let mut cache = WORD_STATS.lock().unwrap_or_else(|e| e.into_inner());
-    cache.ensure_current(&path, today, &tz);
-    cache.stats
+    cache.stats = stats;
+    cache.today_date = Some(today);
+    cache.loaded = true;
+}
+
+fn trigger_background_word_stats_refresh() {
+    if WORD_STATS_REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("vibo-word-stats".into())
+        .spawn(|| {
+            refresh_word_stats_blocking();
+            WORD_STATS_REFRESHING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        WORD_STATS_REFRESHING.store(false, Ordering::Release);
+    }
+}
+
+/// Returns today's (local calendar day) and all-time transcribed word counts without
+/// blocking the macOS main thread on disk I/O.
+///
+/// If the cache has not been loaded yet or the local date rolled over, returns the
+/// best known counts (with `today = 0` on rollover) immediately and triggers a
+/// background reload from `transcriptions.jsonl`.
+pub fn word_stats() -> WordStats {
+    let (_tz, today) = current_local_tz_and_date();
+    let (stats, needs_refresh) = {
+        let mut cache = WORD_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.loaded {
+            (cache.stats, true)
+        } else if cache.today_date != Some(today) {
+            cache.stats.today = 0;
+            cache.today_date = Some(today);
+            (cache.stats, true)
+        } else {
+            (cache.stats, false)
+        }
+    };
+    if needs_refresh {
+        trigger_background_word_stats_refresh();
+    }
+    stats
 }
 
 fn record_word_count(timestamp: &str, words: usize) {
@@ -384,11 +452,9 @@ impl DictationRecord {
         record_word_count(&self.timestamp, self.transcript_words);
 
         let path = jsonl_path();
-        std::thread::spawn(move || {
-            if let Err(err) = append_jsonl(&path, &self) {
-                tracing::warn!(error = %err, "Failed to append transcription latency record");
-            }
-        });
+        if let Err(err) = jsonl_writer_tx().send((path, self)) {
+            tracing::warn!(error = %err, "Failed to enqueue transcription latency record");
+        }
     }
 }
 
@@ -425,8 +491,10 @@ pub fn init_logging(default_level: &str) -> Option<WorkerGuard> {
     let log_dir = settings::logs_dir();
     let _ = fs::create_dir_all(&log_dir);
 
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("{default_level},tungstenite=warn")));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::try_new(format!("{default_level},tungstenite=warn"))
+            .unwrap_or_else(|_| EnvFilter::new("info,tungstenite=warn"))
+    });
 
     let file_appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
@@ -550,14 +618,22 @@ mod tests {
             "not valid json line",
             "",
         ];
-        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let mut raw = lines.join("\n").into_bytes();
+        raw.push(b'\n');
+        // Include a corrupt non-UTF-8 line followed by a valid line to verify scanning continues.
+        raw.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        raw.extend_from_slice(
+            br#"{"timestamp":"2026-11-26T20:00:00Z","outcome":"success","transcript_words":5}"#,
+        );
+        raw.push(b'\n');
+        fs::write(&path, raw).unwrap();
 
         let stats = load_word_stats_from_jsonl(&path, today, &tz);
         assert_eq!(
             stats,
             WordStats {
-                today: 40,
-                total: 140
+                today: 45,
+                total: 145
             }
         );
 

@@ -72,10 +72,11 @@ fn is_another_instance_running() -> bool {
 
 fn main() {
     let settings = Settings::load();
-    let _log_guard = telemetry::init_logging(&settings.log_level);
+    let log_guard = telemetry::init_logging(&settings.log_level);
 
     if is_another_instance_running() {
         tracing::info!("Another Vibo instance is already running; exiting");
+        drop(log_guard);
         return;
     }
 
@@ -98,7 +99,7 @@ fn main() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     install_standard_edit_menu(mtm, &app);
 
-    let ctrl = AppController::new(rt.handle().clone(), settings);
+    let ctrl = AppController::new(rt.handle().clone(), settings, log_guard);
 
     let ctrl_cancel = Arc::clone(&ctrl);
     overlay::init_on_main(mtm, Arc::new(move || ctrl_cancel.cancel_current()));

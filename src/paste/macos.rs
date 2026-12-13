@@ -5,14 +5,17 @@ use crate::paste::input::{HeldPasteChord, press_paste_chord, release_paste_chord
 use crate::paste::{CHORD_HOLD_MS, TxState, WaitDecision, evaluate};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_app_kit::{
-    NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
-};
+use objc2::runtime::ProtocolObject;
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
 use objc2_foundation::{NSArray, NSData, NSInteger, NSObject, NSString};
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Cap total clipboard snapshot bytes (64 MiB) so unusually large binary items never stall paste.
+const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Concealment markers so third-party clipboard managers (Maccy, Paste, etc.) ignore transient pastes.
 const CONCEALMENT_TYPES: [&str; 3] = [
@@ -66,34 +69,47 @@ impl ViboPasteProvider {
     }
 }
 
-enum SavedClipboard {
-    Empty,
-    Text(String),
-    Png(Vec<u8>),
-    Tiff(Vec<u8>),
+#[derive(Default)]
+struct SavedClipboard {
+    items: Vec<Vec<(String, Vec<u8>)>>,
 }
 
 fn snapshot_clipboard() -> SavedClipboard {
     let pb = NSPasteboard::generalPasteboard();
-    if let Some(text) = unsafe { pb.stringForType(NSPasteboardTypeString) } {
-        let s = text.to_string();
-        if !s.is_empty() {
-            return SavedClipboard::Text(s);
+    let Some(pb_items) = pb.pasteboardItems() else {
+        return SavedClipboard::default();
+    };
+    let mut total_bytes: usize = 0;
+    let mut saved_items = Vec::new();
+    for i in 0..pb_items.count() {
+        let item = pb_items.objectAtIndex(i);
+        let types = item.types();
+        let mut entries = Vec::new();
+        for j in 0..types.count() {
+            let uttype = types.objectAtIndex(j);
+            let type_name = uttype.to_string();
+            if CONCEALMENT_TYPES.contains(&type_name.as_str()) {
+                continue;
+            }
+            if let Some(data) = item.dataForType(&uttype) {
+                let bytes = unsafe { data.as_bytes_unchecked() };
+                if total_bytes.saturating_add(bytes.len()) > MAX_SNAPSHOT_BYTES {
+                    tracing::debug!(
+                        type_name = %type_name,
+                        bytes = bytes.len(),
+                        "Skipping oversized clipboard representation during snapshot"
+                    );
+                    continue;
+                }
+                total_bytes += bytes.len();
+                entries.push((type_name, bytes.to_vec()));
+            }
+        }
+        if !entries.is_empty() {
+            saved_items.push(entries);
         }
     }
-    if let Some(png) = unsafe { pb.dataForType(NSPasteboardTypePNG) } {
-        let bytes = unsafe { png.as_bytes_unchecked() }.to_vec();
-        if !bytes.is_empty() {
-            return SavedClipboard::Png(bytes);
-        }
-    }
-    if let Some(tiff) = unsafe { pb.dataForType(NSPasteboardTypeTIFF) } {
-        let bytes = unsafe { tiff.as_bytes_unchecked() }.to_vec();
-        if !bytes.is_empty() {
-            return SavedClipboard::Tiff(bytes);
-        }
-    }
-    SavedClipboard::Empty
+    SavedClipboard { items: saved_items }
 }
 
 fn write_plain_text(text: &str) {
@@ -106,20 +122,28 @@ fn write_plain_text(text: &str) {
 fn restore_clipboard(saved: &SavedClipboard) {
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
-    match saved {
-        SavedClipboard::Empty => {}
-        SavedClipboard::Text(text) => {
-            let ns_text = NSString::from_str(text);
-            let _ = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
-        }
-        SavedClipboard::Png(bytes) => {
+    if saved.items.is_empty() {
+        return;
+    }
+    let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+        Vec::with_capacity(saved.items.len());
+    for entries in &saved.items {
+        let item = NSPasteboardItem::new();
+        let mut wrote_any = false;
+        for (type_name, bytes) in entries {
+            let ns_type = NSString::from_str(type_name);
             let data = NSData::with_bytes(bytes);
-            let _ = unsafe { pb.setData_forType(Some(&data), NSPasteboardTypePNG) };
+            if item.setData_forType(&data, &ns_type) {
+                wrote_any = true;
+            }
         }
-        SavedClipboard::Tiff(bytes) => {
-            let data = NSData::with_bytes(bytes);
-            let _ = unsafe { pb.setData_forType(Some(&data), NSPasteboardTypeTIFF) };
+        if wrote_any {
+            objects.push(ProtocolObject::from_retained(item));
         }
+    }
+    if !objects.is_empty() {
+        let array = NSArray::from_retained_slice(&objects);
+        let _ = pb.writeObjects(&array);
     }
 }
 
@@ -127,16 +151,16 @@ struct MacPending {
     state: Arc<Mutex<TxState>>,
     saved: SavedClipboard,
     change_count: NSInteger,
-    provider: Option<Retained<ViboPasteProvider>>,
     preserve_clipboard: bool,
     transcript: String,
     held_chord: Option<HeldPasteChord>,
     settled: bool,
 }
 
-// SAFETY: `MacPending`'s Objective-C `provider` is only created, read, and dropped on the
-// macOS main thread via `DispatchQueue::main()`. Background threads only read `settled` / `state`.
-unsafe impl Send for MacPending {}
+thread_local! {
+    /// Active Objective-C pasteboard promise provider kept strictly on the macOS main thread.
+    static ACTIVE_PROVIDER: RefCell<Option<Retained<ViboPasteProvider>>> = const { RefCell::new(None) };
+}
 
 struct PreSnapshot {
     change_count: NSInteger,
@@ -205,7 +229,7 @@ fn settle_on_main(pending: &Arc<Mutex<MacPending>>) {
         tracing::debug!("Restored previous clipboard");
     }
 
-    p.provider = None;
+    ACTIVE_PROVIDER.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn flush_pending_on_main() {
@@ -278,7 +302,7 @@ fn run_on_main(text: &str, preserve_clipboard: bool) -> Result<(), String> {
         }
     } else {
         *PRE_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        SavedClipboard::Empty
+        SavedClipboard::default()
     };
 
     let state = Arc::new(Mutex::new(TxState::new()));
@@ -304,19 +328,25 @@ fn run_on_main(text: &str, preserve_clipboard: bool) -> Result<(), String> {
     let held_chord = match press_paste_chord() {
         Ok(held) => Some(held),
         Err(err) => {
-            if let Ok(mut st) = state.lock() {
-                st.injection_failed = true;
-            }
             tracing::error!(error = %err, "Failed to post Cmd+V CGEvent");
+            // Immediately restore the previous clipboard (or write plain text) so a failed
+            // injection never loses the user's clipboard or leaves a stale concealed promise.
+            if pasteboard.changeCount() == change_count {
+                if preserve_clipboard {
+                    restore_clipboard(&saved);
+                } else {
+                    write_plain_text(text);
+                }
+            }
             return Err(err);
         }
     };
 
+    ACTIVE_PROVIDER.with(|slot| *slot.borrow_mut() = Some(provider));
     let pending = Arc::new(Mutex::new(MacPending {
         state,
         saved,
         change_count,
-        provider: Some(provider),
         preserve_clipboard,
         transcript: text.to_string(),
         held_chord,
@@ -329,6 +359,9 @@ fn run_on_main(text: &str, preserve_clipboard: bool) -> Result<(), String> {
 
 pub fn paste_on_main_sync(text: &str, preserve_clipboard: bool) -> Result<(), String> {
     let _guard = PASTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if MainThreadMarker::new().is_some() {
+        return run_on_main(text, preserve_clipboard);
+    }
     let text = text.to_string();
     let (tx, rx) = mpsc::sync_channel(1);
     DispatchQueue::main().exec_async(move || {

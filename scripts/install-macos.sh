@@ -6,10 +6,24 @@ APP_NAME="Vibo"
 BUNDLE_ID="io.github.tharunreddy.vibo"
 INSTALL_PATH="/Applications/${APP_NAME}.app"
 
-if [[ $# -gt 0 ]]; then
-    echo "Unknown argument: $1"
-    exit 1
-fi
+RESET_TCC=1
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --keep-permissions)
+            RESET_TCC=0
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--keep-permissions]"
+            echo "Builds, signs, and installs /Applications/${APP_NAME}.app."
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1"
+            exit 1
+            ;;
+    esac
+done
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -26,7 +40,9 @@ fi
 HELPER_PKG="$ROOT_DIR/swift/vibo-cohere-helper"
 HELPER_BIN=""
 HELPER_BUNDLE=""
-if [[ -d "$HELPER_PKG" ]] && command -v swift >/dev/null 2>&1 && [[ "$(uname -m)" == "arm64" ]]; then
+SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo "0")"
+SDK_MAJOR="${SDK_VER%%.*}"
+if [[ -d "$HELPER_PKG" ]] && command -v swift >/dev/null 2>&1 && [[ "$(uname -m)" == "arm64" ]] && [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] && [[ "$SDK_MAJOR" -ge 26 ]]; then
     echo "==> Building vibo-cohere-helper (Swift Metal ASR helper, release)..."
     swift build --package-path "$HELPER_PKG" -c release
     SWIFT_BIN_DIR="$(swift build --package-path "$HELPER_PKG" -c release --show-bin-path)"
@@ -37,7 +53,7 @@ if [[ -d "$HELPER_PKG" ]] && command -v swift >/dev/null 2>&1 && [[ "$(uname -m)
         HELPER_BUNDLE="$SWIFT_BIN_DIR/cohere-metal_CohereMetal.bundle"
     fi
 else
-    echo "==> Skipping vibo-cohere-helper build (requires Apple Silicon + Swift toolchain)"
+    echo "==> Skipping vibo-cohere-helper build (Local Mode requires Apple Silicon + macOS 26+ SDK; detected SDK ${SDK_VER})"
 fi
 
 echo "==> Generating macOS app icon (${APP_NAME}.icns)..."
@@ -46,8 +62,7 @@ trap 'rm -rf "$ICON_WORK"' EXIT
 ICONSET="$ICON_WORK/${APP_NAME}.iconset"
 mkdir -p "$ICONSET"
 
-# Generate a clean 1024x1024 minimalist waveform icon using macOS built-in Python/CoreGraphics
-# (falls back to a minimal PNG via sips if PyObjC/Quartz isn't present).
+# Generate a clean 1024x1024 minimalist waveform PNG icon directly in pure Python (zero dependencies).
 python3 - "$ICON_WORK/icon_1024.png" <<'PYEOF'
 import math, struct, sys, zlib
 
@@ -147,7 +162,10 @@ if [[ -n "$HELPER_BIN" ]]; then
 fi
 
 echo "==> Signing ${APP_NAME}.app with Entitlements.plist..."
-codesign --force --deep --sign - --entitlements "$ROOT_DIR/macos/Entitlements.plist" "$STAGE_APP"
+if [[ -n "$HELPER_BIN" ]]; then
+    codesign --force --sign - "$STAGE_APP/Contents/Helpers/cohere-metal/vibo-cohere-helper"
+fi
+codesign --force --sign - --entitlements "$ROOT_DIR/macos/Entitlements.plist" "$STAGE_APP"
 
 echo "==> Stopping any running ${APP_NAME}..."
 pkill -x "${APP_NAME}" 2>/dev/null || true
@@ -163,14 +181,14 @@ if [[ -d "$INSTALL_PATH" ]]; then
 fi
 mv "$STAGE_APP" "$INSTALL_PATH"
 
-echo "==> Resetting macOS TCC permissions for ${BUNDLE_ID}..."
-tccutil reset All "$BUNDLE_ID" 2>/dev/null || true
+if [[ "$RESET_TCC" -eq 1 ]]; then
+    echo "==> Resetting macOS TCC permissions for ${BUNDLE_ID}..."
+    tccutil reset All "$BUNDLE_ID" 2>/dev/null || true
+else
+    echo "==> Keeping existing macOS TCC permissions (--keep-permissions)"
+fi
 
 echo "==> Installed to ${INSTALL_PATH} ($(du -sh "$INSTALL_PATH" | awk '{print $1}'))"
-COHERE_DIR="${COHERE_METAL_DIR:-$HOME/.cache/cohere-metal/nano}"
-if [[ ! -f "$COHERE_DIR/weights.bin" ]]; then
-    echo "==> Tip: For Local Mode, export the Cohere Metal model once with:"
-    echo "    ./scripts/setup-cohere-metal-model.sh"
-fi
 echo "==> Launching ${APP_NAME}..."
+echo "    (Select Engine → Local in the menu bar to automatically set up Cohere Metal + Kapitsa.)"
 open -a "$INSTALL_PATH"

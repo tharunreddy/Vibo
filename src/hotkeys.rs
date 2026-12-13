@@ -211,7 +211,8 @@ pub fn validate_shortcut(raw: &str) -> Result<Hotkey, String> {
 
 /// True if the shortcut uses only modifier keys (immune to macOS Secure Input).
 pub fn is_modifier_only_shortcut(raw: &str) -> bool {
-    raw.parse::<Hotkey>()
+    raw.trim()
+        .parse::<Hotkey>()
         .map(|h| h.key.is_none())
         .unwrap_or(false)
 }
@@ -231,7 +232,10 @@ pub fn capture_shortcut_blocking(
     let mut saw_press = false;
 
     loop {
-        if stop_rx.try_recv().is_ok() {
+        if !matches!(
+            stop_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ) {
             return Ok(None);
         }
 

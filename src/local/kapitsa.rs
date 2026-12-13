@@ -4,35 +4,67 @@
 //! instance (for example started by Handy or manually) with a matching model is reused
 //! without loading a duplicate 20+ GB model in Apple Silicon unified memory.
 
-use crate::local::post_process::is_loopback;
+use crate::local::post_process::HttpClientPair;
 use crate::local::sidecar::Sidecar;
 use crate::settings::{self, DEFAULT_KAPITSA_MODEL};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static GLOBAL_KAPITSA_MANAGER: OnceLock<Arc<KapitsaManager>> = OnceLock::new();
 
 const FALLBACK_MODELS: &[&str] = &[DEFAULT_KAPITSA_MODEL, "qwen3.8-27b"];
 const HEALTH_POLL_TIMEOUT: Duration = Duration::from_millis(600);
+const CLI_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn health_client(base_url: &str) -> Option<&'static reqwest::Client> {
-    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
-    static PROXIED: OnceLock<reqwest::Client> = OnceLock::new();
+    static CLIENTS: HttpClientPair = HttpClientPair::new();
+    CLIENTS
+        .get_or_build(base_url, |b| b.timeout(HEALTH_POLL_TIMEOUT))
+        .ok()
+}
 
-    let direct = is_loopback(base_url);
-    let slot = if direct { &DIRECT } else { &PROXIED };
-    if let Some(client) = slot.get() {
-        return Some(client);
-    }
-
-    let mut builder = reqwest::Client::builder().timeout(HEALTH_POLL_TIMEOUT);
-    if direct {
-        builder = builder.no_proxy();
-    }
-    let client = builder.build().ok()?;
-    Some(slot.get_or_init(|| client))
+fn run_kapitsa_list_with_timeout(bin: &Path, timeout: Duration) -> Option<String> {
+    let mut child = Command::new(bin)
+        .arg("list")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                tracing::warn!(
+                    timeout_s = timeout.as_secs(),
+                    "`kapitsa list` timed out; killing"
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let output = reader.join().ok()?;
+    status
+        .filter(|s| s.success())
+        .map(|_| String::from_utf8_lossy(&output).into_owned())
 }
 
 #[derive(Default)]
@@ -270,11 +302,12 @@ impl KapitsaManager {
         if models.is_empty()
             && managed_local
             && let Some(bin) = Self::find_kapitsa_binary()
-            && let Ok(Ok(output)) =
-                tokio::task::spawn_blocking(move || Command::new(bin).arg("list").output()).await
-            && output.status.success()
+            && let Ok(Some(stdout)) = tokio::task::spawn_blocking(move || {
+                run_kapitsa_list_with_timeout(&bin, CLI_LIST_TIMEOUT)
+            })
+            .await
         {
-            models = Self::parse_kapitsa_list_output(&String::from_utf8_lossy(&output.stdout));
+            models = Self::parse_kapitsa_list_output(&stdout);
         }
 
         if models.is_empty() && managed_local {
@@ -287,6 +320,20 @@ impl KapitsaManager {
         }
 
         models
+    }
+
+    /// Returns `true` if `kapitsa list` reports `model` as completely downloaded locally.
+    pub fn is_model_downloaded_locally(model: &str) -> bool {
+        let target = Self::resolve_model(model);
+        let Some(bin) = Self::find_kapitsa_binary() else {
+            return false;
+        };
+        let Some(stdout) = run_kapitsa_list_with_timeout(&bin, CLI_LIST_TIMEOUT) else {
+            return false;
+        };
+        Self::parse_kapitsa_list_output(&stdout)
+            .iter()
+            .any(|downloaded| Self::model_matches(downloaded, &target))
     }
 
     /// Compares a running model ID against a requested model ID.
@@ -372,7 +419,7 @@ impl KapitsaManager {
 
         let _guard = self.spawn_lock.lock().await;
 
-        let old_sidecar_to_stop = {
+        let (old_sidecar_to_stop, spawn_gen) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let is_alive = state
                 .sidecar
@@ -402,19 +449,33 @@ impl KapitsaManager {
                     "Restarting owned Kapitsa server for new model/port"
                 );
                 state.generation = state.generation.wrapping_add(1);
+                let gen_id = state.generation;
                 state.model = None;
                 state.port = None;
-                state.sidecar.take()
+                (state.sidecar.take(), gen_id)
             } else {
+                state.generation = state.generation.wrapping_add(1);
+                let gen_id = state.generation;
                 state.sidecar = None;
                 state.model = None;
                 state.port = None;
-                None
+                (None, gen_id)
             }
         };
 
         if let Some(mut sidecar) = old_sidecar_to_stop {
             let _ = tokio::task::spawn_blocking(move || sidecar.shutdown()).await;
+        }
+
+        // Abort before probing/spawning if `shutdown()` ran concurrently.
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+            != spawn_gen
+        {
+            return Err("Kapitsa startup was superseded by shutdown".to_string());
         }
 
         // Reuse an already-running external Kapitsa instance (e.g. from Handy) if compatible.
@@ -440,6 +501,17 @@ impl KapitsaManager {
             return Err(err);
         }
 
+        // Re-check generation after the async health check so a concurrent shutdown is never bypassed.
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+            != spawn_gen
+        {
+            return Err("Kapitsa startup was superseded by shutdown".to_string());
+        }
+
         let kapitsa_bin = Self::find_kapitsa_binary().ok_or_else(|| {
             "Kapitsa binary not found. Install Kapitsa via Homebrew (`brew install nace-ai/tap/kapitsa`)."
                 .to_string()
@@ -451,12 +523,6 @@ impl KapitsaManager {
             model = %target_model,
             "Starting Kapitsa sidecar"
         );
-
-        let spawn_gen = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.generation = state.generation.wrapping_add(1);
-            state.generation
-        };
 
         let args = Self::serve_args(port, &target_model);
         let log_path = Self::log_file_path();
@@ -572,16 +638,13 @@ impl KapitsaManager {
 
     /// Terminates Vibo's owned Kapitsa sidecar (if any), reclaiming unified memory.
     pub fn shutdown(&self) {
-        let maybe_sidecar = self
-            .state
-            .lock()
-            .map(|mut guard| {
-                guard.generation = guard.generation.wrapping_add(1);
-                guard.model = None;
-                guard.port = None;
-                guard.sidecar.take()
-            })
-            .unwrap_or(None);
+        let maybe_sidecar = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.model = None;
+            guard.port = None;
+            guard.sidecar.take()
+        };
 
         if let Some(mut sidecar) = maybe_sidecar {
             sidecar.shutdown();

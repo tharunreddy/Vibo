@@ -5,6 +5,8 @@
 //! (`process_group(0)`) so `SIGTERM`/`SIGKILL` reaches descendants cleanly, and mirrors
 //! the PID to disk so a subsequent launch can reap any server orphaned by a crash.
 
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,6 +15,44 @@ use std::time::{Duration, Instant};
 /// Grace period after `SIGTERM` before escalating to `SIGKILL`.
 const TERM_GRACE: Duration = Duration::from_millis(2_500);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Cap sidecar log files at 5 MiB (truncated on next spawn) so long-lived logs stay bounded.
+pub(crate) const MAX_SIDECAR_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Opens a sidecar log file with `0600` permissions, truncating it on spawn if it exceeds
+/// [`MAX_SIDECAR_LOG_BYTES`].
+pub(crate) fn open_sidecar_log(log_path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let truncate = std::fs::metadata(log_path)
+        .map(|m| m.len() >= MAX_SIDECAR_LOG_BYTES)
+        .unwrap_or(false);
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(log_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn valid_pid(pid: u32) -> Option<libc::pid_t> {
+    (pid > 1 && pid <= i32::MAX as u32).then_some(pid as libc::pid_t)
+}
 
 /// A child process owned by Vibo that must be stopped cleanly on teardown.
 pub struct Sidecar {
@@ -29,13 +69,7 @@ impl Sidecar {
         log_path: &Path,
         pid_file: Option<PathBuf>,
     ) -> Result<Self, String> {
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
+        let log_file = open_sidecar_log(log_path)
             .map_err(|e| format!("Failed to open {name} log file: {e}"))?;
         let log_err = log_file
             .try_clone()
@@ -181,7 +215,9 @@ fn wait_for_exit(child: &mut Child, budget: Duration) -> bool {
 
 #[cfg(unix)]
 fn send_signal(child: &Child, signal: i32) -> std::io::Result<()> {
-    let pid = child.id() as libc::pid_t;
+    let Some(pid) = valid_pid(child.id()) else {
+        return Ok(());
+    };
     if unsafe { libc::kill(-pid, signal) } == 0 {
         return Ok(());
     }
@@ -244,6 +280,10 @@ pub fn reap_orphan(name: &str, binary_hint: &str, pid_file: &Path, port: Option<
         remove();
         return;
     };
+    if valid_pid(pid).is_none() {
+        remove();
+        return;
+    }
 
     let command_line = process_command_line(pid);
     let is_our_server = command_line
@@ -263,7 +303,9 @@ pub fn reap_orphan(name: &str, binary_hint: &str, pid_file: &Path, port: Option<
     );
 
     for &p in &tree {
-        unsafe { libc::kill(p as libc::pid_t, libc::SIGTERM) };
+        if let Some(raw) = valid_pid(p) {
+            unsafe { libc::kill(raw, libc::SIGTERM) };
+        }
     }
     if !wait_for_pids(&tree, TERM_GRACE) {
         tracing::warn!(
@@ -271,7 +313,9 @@ pub fn reap_orphan(name: &str, binary_hint: &str, pid_file: &Path, port: Option<
             "Orphaned sidecar did not exit in time; sending SIGKILL"
         );
         for &p in &tree {
-            unsafe { libc::kill(p as libc::pid_t, libc::SIGKILL) };
+            if let Some(raw) = valid_pid(p) {
+                unsafe { libc::kill(raw, libc::SIGKILL) };
+            }
         }
         if !wait_for_pids(&tree, TERM_GRACE) {
             tracing::error!(
@@ -300,6 +344,7 @@ fn process_command_line(pid: u32) -> Option<String> {
 #[cfg(unix)]
 fn descendants(pid: u32) -> Vec<u32> {
     let mut found = Vec::new();
+    let mut visited = HashSet::from([pid]);
     let mut queue = vec![pid];
     while let Some(parent) = queue.pop() {
         let Ok(output) = Command::new("pgrep")
@@ -312,8 +357,10 @@ fn descendants(pid: u32) -> Vec<u32> {
             .split_whitespace()
             .filter_map(|s| s.parse::<u32>().ok())
         {
-            found.push(child);
-            queue.push(child);
+            if valid_pid(child).is_some() && visited.insert(child) {
+                found.push(child);
+                queue.push(child);
+            }
         }
     }
     found
@@ -325,7 +372,8 @@ fn wait_for_pids(pids: &[u32], budget: Duration) -> bool {
     loop {
         let any_alive = pids
             .iter()
-            .any(|&p| unsafe { libc::kill(p as libc::pid_t, 0) } == 0);
+            .filter_map(|&p| valid_pid(p))
+            .any(|p| unsafe { libc::kill(p, 0) } == 0);
         if !any_alive {
             return true;
         }
@@ -343,7 +391,14 @@ fn write_pid_file(path: &Path, pid: u32) {
         tracing::warn!(path = %parent.display(), error = %e, "Failed to create PID dir");
         return;
     }
-    if let Err(e) = std::fs::File::create(path).and_then(|mut f| write!(f, "{pid}")) {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Err(e) = opts.open(path).and_then(|mut f| write!(f, "{pid}")) {
         tracing::warn!(path = %path.display(), error = %e, "Failed to write PID file");
     }
 }

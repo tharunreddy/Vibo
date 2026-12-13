@@ -17,6 +17,7 @@ use crate::telemetry;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,11 +84,11 @@ impl AsrProvider for CohereMetalProvider {
 
     fn readiness_warning(&self) -> Option<String> {
         if cohere_helper::find_helper_binary().is_none() {
-            Some("Cohere helper missing (run install-macos.sh)".to_string())
+            Some("Cohere Metal helper missing".to_string())
         } else if !settings::cohere_model_dir_is_ready(&self.model_dir) {
-            Some("Cohere model not exported (run setup script)".to_string())
+            Some("Cohere Metal weights not downloaded".to_string())
         } else if self.uses_managed_kapitsa && KapitsaManager::find_kapitsa_binary().is_none() {
-            Some("Kapitsa not installed (`brew install nace-ai/tap/kapitsa`)".to_string())
+            Some("Kapitsa server not installed".to_string())
         } else {
             None
         }
@@ -114,6 +115,8 @@ impl AsrProvider for CohereMetalProvider {
             kapitsa_model: self.kapitsa_model.clone(),
             post_process_prompt: self.post_process_prompt.clone(),
             pcm: Mutex::new(Vec::with_capacity(16_000 * 15)),
+            pcm_capped_logged: AtomicBool::new(false),
+            keep_warm_stopped: AtomicBool::new(false),
         }))
     }
 
@@ -173,12 +176,39 @@ struct CohereMetalSession {
     kapitsa_model: String,
     post_process_prompt: String,
     pcm: Mutex<Vec<f32>>,
+    pcm_capped_logged: AtomicBool,
+    keep_warm_stopped: AtomicBool,
+}
+
+impl CohereMetalSession {
+    fn stop_keep_warm_once(&self) {
+        if !self.keep_warm_stopped.swap(true, Ordering::AcqRel) {
+            self.helper.keep_warm_stop();
+        }
+    }
+}
+
+impl Drop for CohereMetalSession {
+    fn drop(&mut self) {
+        self.stop_keep_warm_once();
+    }
 }
 
 impl AsrSession for CohereMetalSession {
     fn feed_pcm(&self, samples: &[f32]) -> Result<(), String> {
         let mut guard = self.pcm.lock().unwrap_or_else(|e| e.into_inner());
-        guard.extend_from_slice(samples);
+        let remaining = cohere_helper::MAX_COHERE_SAMPLES.saturating_sub(guard.len());
+        if remaining == 0 {
+            if !self.pcm_capped_logged.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    max_samples = cohere_helper::MAX_COHERE_SAMPLES,
+                    "Local audio buffer reached maximum recording limit; dropping excess samples"
+                );
+            }
+            return Ok(());
+        }
+        let take = samples.len().min(remaining);
+        guard.extend_from_slice(&samples[..take]);
         Ok(())
     }
 
@@ -194,7 +224,7 @@ impl AsrSession for CohereMetalSession {
             let stop_to_eos_ms = telemetry::ms(stop_requested_at.elapsed());
 
             if samples.is_empty() {
-                self.helper.keep_warm_stop();
+                self.stop_keep_warm_once();
                 return Ok(AsrResult {
                     text: String::new(),
                     timings: AsrTimings {
@@ -205,11 +235,12 @@ impl AsrSession for CohereMetalSession {
             }
 
             let eos_started_at = Instant::now();
+            self.keep_warm_stopped.store(true, Ordering::Release);
             let asr = self
                 .helper
                 .transcribe(
-                    self.model_dir,
-                    self.language,
+                    self.model_dir.clone(),
+                    self.language.clone(),
                     COHERE_DECODE_MODE.to_string(),
                     samples,
                 )
@@ -295,7 +326,7 @@ impl AsrSession for CohereMetalSession {
     }
 
     fn cancel(self: Box<Self>) {
-        self.helper.keep_warm_stop();
+        self.stop_keep_warm_once();
     }
 }
 
@@ -381,6 +412,8 @@ while True:
             kapitsa_model: "custom-model".into(),
             post_process_prompt: "Polish.".into(),
             pcm: Mutex::new(vec![0.1, 0.2, 0.3]),
+            pcm_capped_logged: AtomicBool::new(false),
+            keep_warm_stopped: AtomicBool::new(false),
         });
 
         let result = session.finish(Instant::now()).await.unwrap();
@@ -411,6 +444,8 @@ while True:
             kapitsa_model: "custom-model".into(),
             post_process_prompt: "Polish.".into(),
             pcm: Mutex::new(vec![0.1, 0.2]),
+            pcm_capped_logged: AtomicBool::new(false),
+            keep_warm_stopped: AtomicBool::new(false),
         });
 
         let result = session.finish(Instant::now()).await.unwrap();

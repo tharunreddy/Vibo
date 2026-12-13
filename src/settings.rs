@@ -2,9 +2,14 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const APP_NAME: &str = "Vibo";
 pub const DEFAULT_GEMINI_LIVE_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -96,7 +101,7 @@ impl SoundTheme {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub engine: DictationEngine,
@@ -133,6 +138,41 @@ pub struct Settings {
     pub launch_at_login: bool,
     pub log_transcript_text: bool,
     pub log_level: String,
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_key = if self.gemini_api_key.trim().is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("Settings")
+            .field("engine", &self.engine)
+            .field("gemini_api_key", &redacted_key)
+            .field("gemini_live_endpoint", &self.gemini_live_endpoint)
+            .field("language_codes", &self.language_codes)
+            .field("custom_vocabulary_len", &self.custom_vocabulary.len())
+            .field("local_asr_model_dir", &self.local_asr_model_dir)
+            .field("local_asr_language", &self.local_asr_language)
+            .field("local_kapitsa_port", &self.local_kapitsa_port)
+            .field("local_kapitsa_base_url", &self.local_kapitsa_base_url)
+            .field("local_kapitsa_model", &self.local_kapitsa_model)
+            .field("shortcut", &self.shortcut)
+            .field("shortcut_activation", &self.shortcut_activation)
+            .field("hold_threshold_ms", &self.hold_threshold_ms)
+            .field("microphone", &self.microphone)
+            .field("overlay_position", &self.overlay_position)
+            .field("sound_feedback", &self.sound_feedback)
+            .field("sound_theme", &self.sound_theme)
+            .field("sound_volume", &self.sound_volume)
+            .field("append_trailing_space", &self.append_trailing_space)
+            .field("preserve_clipboard", &self.preserve_clipboard)
+            .field("launch_at_login", &self.launch_at_login)
+            .field("log_transcript_text", &self.log_transcript_text)
+            .field("log_level", &self.log_level)
+            .finish()
+    }
 }
 
 impl Default for Settings {
@@ -272,7 +312,11 @@ impl Settings {
                     if parsed.shortcut.trim().is_empty() {
                         parsed.shortcut = DEFAULT_SHORTCUT.to_string();
                     }
-                    parsed.sound_volume = parsed.sound_volume.clamp(0.0, 1.0);
+                    if !parsed.sound_volume.is_finite() {
+                        parsed.sound_volume = DEFAULT_SOUND_VOLUME;
+                    } else {
+                        parsed.sound_volume = parsed.sound_volume.clamp(0.0, 1.0);
+                    }
                     parsed
                 }
                 Err(err) => {
@@ -284,10 +328,18 @@ impl Settings {
                     Self::default()
                 }
             },
-            Err(_) => {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 let defaults = Self::default();
                 let _ = defaults.save_to(path);
                 defaults
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "Failed to read settings.json; using defaults without overwriting file"
+                );
+                Self::default()
             }
         }
     }
@@ -297,17 +349,36 @@ impl Settings {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create settings dir {}", parent.display()))?;
-        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create settings dir {}", parent.display()))?;
         let json = serde_json::to_string_pretty(self).context("Failed to serialize settings")?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, format!("{json}\n"))
-            .with_context(|| format!("Failed to write temp settings {}", tmp.display()))?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        fs::rename(&tmp, path)
-            .with_context(|| format!("Failed to replace settings file {}", path.display()))?;
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".settings.{}.{seq}.tmp", std::process::id()));
+        let write_result = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("Failed to write temp settings {}", tmp.display()));
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("Failed to replace settings file {}", path.display()));
+        }
         Ok(())
     }
 }
@@ -424,6 +495,7 @@ pub fn format_shortcut_display(binding: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn defaults_use_right_option_command_and_cloud_engine() {
@@ -533,5 +605,22 @@ mod tests {
 
         let capped = parse_custom_vocabulary_input("one, two, three", 2);
         assert_eq!(capped, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn debug_redacts_api_key_and_load_preserves_unreadable_file() {
+        let s = Settings {
+            gemini_api_key: "super-secret-api-key".into(),
+            ..Default::default()
+        };
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("super-secret-api-key"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Non-NotFound read error (path is a directory) must not clobber or panic.
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = Settings::load_from(dir.path());
+        assert_eq!(loaded.shortcut, DEFAULT_SHORTCUT);
+        assert!(dir.path().is_dir());
     }
 }

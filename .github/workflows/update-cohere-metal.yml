@@ -1,0 +1,255 @@
+name: Update cohere-metal
+
+on:
+  schedule:
+    # Weekly on Mondays at 14:00 UTC (aligned with Dependabot's weekly cadence).
+    - cron: '0 14 * * 1'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Optional cohere-metal commit SHA to pin (defaults to upstream main HEAD)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-cohere-metal
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Check & open cohere-metal bump PR
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check upstream cohere-metal revision
+        id: check
+        env:
+          INPUT_REV: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          PKG="swift/vibo-cohere-helper/Package.swift"
+          CURRENT_REV="$(awk '
+            /cohere-metal\.git/ { in_pkg = 1 }
+            in_pkg && /revision:/ {
+              sub(/.*revision:[[:space:]]*"/, "")
+              sub(/".*/, "")
+              print
+              exit
+            }
+            in_pkg && /\)/ { in_pkg = 0 }
+          ' "$PKG")"
+
+          if [[ ! "$CURRENT_REV" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Failed to parse current cohere-metal revision from $PKG"
+            exit 1
+          fi
+
+          if [[ -n "$INPUT_REV" ]]; then
+            TARGET_REV="$INPUT_REV"
+          else
+            TARGET_REV="$(git ls-remote https://github.com/BradleyFarquharson/cohere-metal.git refs/heads/main | awk '{print $1}')"
+          fi
+
+          if [[ ! "$TARGET_REV" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Invalid target cohere-metal revision: '$TARGET_REV'"
+            exit 1
+          fi
+
+          echo "current_rev=$CURRENT_REV" >> "$GITHUB_OUTPUT"
+          echo "target_rev=$TARGET_REV" >> "$GITHUB_OUTPUT"
+          echo "current_short=${CURRENT_REV:0:7}" >> "$GITHUB_OUTPUT"
+          echo "target_short=${TARGET_REV:0:7}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$CURRENT_REV" == "$TARGET_REV" ]]; then
+            echo "needs_update=false" >> "$GITHUB_OUTPUT"
+            echo "cohere-metal is already up to date at \`${CURRENT_REV:0:7}\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "needs_update=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Inspect upstream changes
+        if: steps.check.outputs.needs_update == 'true'
+        id: inspect
+        env:
+          CURRENT_REV: ${{ steps.check.outputs.current_rev }}
+          TARGET_REV: ${{ steps.check.outputs.target_rev }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_DIR="$RUNNER_TEMP/cohere-metal"
+          git clone --quiet --filter=blob:none --no-checkout \
+            https://github.com/BradleyFarquharson/cohere-metal.git "$UPSTREAM_DIR"
+
+          COMMIT_LOG="$RUNNER_TEMP/commits.md"
+          if git -C "$UPSTREAM_DIR" merge-base --is-ancestor "$CURRENT_REV" "$TARGET_REV" 2>/dev/null; then
+            git -C "$UPSTREAM_DIR" log --oneline --no-decorate "${CURRENT_REV}..${TARGET_REV}" \
+              | sed 's/^\([0-9a-f]\{7,\}\) /- [`\1`](https:\/\/github.com\/BradleyFarquharson\/cohere-metal\/commit\/\1) /' \
+              > "$COMMIT_LOG"
+            COMMIT_COUNT="$(git -C "$UPSTREAM_DIR" rev-list --count "${CURRENT_REV}..${TARGET_REV}")"
+          else
+            echo "- Upstream history diverged or target is not a direct descendant of \`${CURRENT_REV:0:7}\`." > "$COMMIT_LOG"
+            COMMIT_COUNT="unknown"
+          fi
+
+          CHANGED_FILES="$RUNNER_TEMP/changed_files.txt"
+          git -C "$UPSTREAM_DIR" diff --name-only "$CURRENT_REV" "$TARGET_REV" > "$CHANGED_FILES" || true
+
+          EXPORT_CHANGED="false"
+          if grep -Eq '^tools/(export\.py|requirements\.txt)$' "$CHANGED_FILES"; then
+            EXPORT_CHANGED="true"
+          fi
+
+          SWIFT_CHANGED="false"
+          if grep -Eq '^Sources/CohereMetal/' "$CHANGED_FILES"; then
+            SWIFT_CHANGED="true"
+          fi
+
+          echo "commit_count=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
+          echo "export_changed=$EXPORT_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "swift_changed=$SWIFT_CHANGED" >> "$GITHUB_OUTPUT"
+
+      - name: Bump Package.swift and resolve Package.resolved
+        if: steps.check.outputs.needs_update == 'true'
+        env:
+          CURRENT_REV: ${{ steps.check.outputs.current_rev }}
+          TARGET_REV: ${{ steps.check.outputs.target_rev }}
+        run: |
+          set -euo pipefail
+          python3 - "$CURRENT_REV" "$TARGET_REV" <<'PYEOF'
+          import pathlib, sys
+
+          old_rev, new_rev = sys.argv[1], sys.argv[2]
+          path = pathlib.Path("swift/vibo-cohere-helper/Package.swift")
+          content = path.read_text(encoding="utf-8")
+          old_needle = f'revision: "{old_rev}"'
+          new_needle = f'revision: "{new_rev}"'
+          if content.count(old_needle) != 1:
+              raise SystemExit(f"Expected 1 occurrence of {old_needle} in {path}, found {content.count(old_needle)}")
+          path.write_text(content.replace(old_needle, new_needle, 1), encoding="utf-8")
+          PYEOF
+
+          swift package resolve --package-path swift/vibo-cohere-helper
+
+      - name: Verify vibo-cohere-helper build (when macOS 26+ SDK is available)
+        if: steps.check.outputs.needs_update == 'true'
+        id: swift_build
+        run: |
+          set -euo pipefail
+          SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo "0")"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          echo "sdk_version=$SDK_VER" >> "$GITHUB_OUTPUT"
+
+          if [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] && [[ "$SDK_MAJOR" -ge 26 ]]; then
+            if swift build --package-path swift/vibo-cohere-helper -c release > "$RUNNER_TEMP/swift-build.log" 2>&1; then
+              echo "status=passed" >> "$GITHUB_OUTPUT"
+            else
+              echo "status=failed" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "status=skipped" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update pull request
+        if: steps.check.outputs.needs_update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_REV: ${{ steps.check.outputs.current_rev }}
+          TARGET_REV: ${{ steps.check.outputs.target_rev }}
+          CURRENT_SHORT: ${{ steps.check.outputs.current_short }}
+          TARGET_SHORT: ${{ steps.check.outputs.target_short }}
+          COMMIT_COUNT: ${{ steps.inspect.outputs.commit_count }}
+          EXPORT_CHANGED: ${{ steps.inspect.outputs.export_changed }}
+          SWIFT_CHANGED: ${{ steps.inspect.outputs.swift_changed }}
+          BUILD_STATUS: ${{ steps.swift_build.outputs.status }}
+          SDK_VER: ${{ steps.swift_build.outputs.sdk_version }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/update-cohere-metal"
+          TITLE="chore(deps): bump cohere-metal from ${CURRENT_SHORT} to ${TARGET_SHORT}"
+
+          # Build PR body markdown
+          BODY_FILE="$RUNNER_TEMP/pr-body.md"
+          {
+            echo "Bumps [\`BradleyFarquharson/cohere-metal\`](https://github.com/BradleyFarquharson/cohere-metal) from \`${CURRENT_SHORT}\` to \`${TARGET_SHORT}\` ([compare](https://github.com/BradleyFarquharson/cohere-metal/compare/${CURRENT_REV}...${TARGET_REV}))."
+            echo ""
+            echo "\`scripts/setup-cohere-metal-model.sh\` reads the pinned revision directly from \`swift/vibo-cohere-helper/Package.swift\`, so both the Swift Metal helper and weight exporter stay in sync."
+            echo ""
+
+            if [[ "$BUILD_STATUS" == "passed" ]]; then
+              echo "- **Swift helper build (\`vibo-cohere-helper\`)**: Passed on macOS SDK \`${SDK_VER}\`."
+            elif [[ "$BUILD_STATUS" == "failed" ]]; then
+              echo "- **Swift helper build (\`vibo-cohere-helper\`)**: **FAILED** on macOS SDK \`${SDK_VER}\` (PR opened as draft; see build log below)."
+            else
+              echo "- **Swift helper build (\`vibo-cohere-helper\`)**: Skipped on runner (macOS SDK \`${SDK_VER}\` < 26); verify locally with \`./scripts/install-macos.sh\`."
+            fi
+
+            if [[ "$EXPORT_CHANGED" == "true" ]]; then
+              echo "- **Model exporter changed (\`tools/export.py\` or \`tools/requirements.txt\`)**: Check whether existing users need \`./scripts/setup-cohere-metal-model.sh --force\`."
+            else
+              echo "- **Model exporter unchanged**: Existing exported weights in \`~/.cache/cohere-metal/nano\` remain compatible."
+            fi
+
+            if [[ "$SWIFT_CHANGED" == "true" ]]; then
+              echo "- **\`Sources/CohereMetal/\` changed**: Review upstream diff for any API or kernel changes affecting \`HelperMain.swift\`."
+            fi
+
+            echo ""
+            echo "### Upstream commits (${COMMIT_COUNT})"
+            echo ""
+            head -n 50 "$RUNNER_TEMP/commits.md"
+            TOTAL_LINES="$(wc -l < "$RUNNER_TEMP/commits.md" | tr -d ' ')"
+            if [[ "$TOTAL_LINES" -gt 50 ]]; then
+              echo ""
+              echo "_...and $((TOTAL_LINES - 50)) more commits. See the full [compare view](https://github.com/BradleyFarquharson/cohere-metal/compare/${CURRENT_REV}...${TARGET_REV})._"
+            fi
+
+            if [[ "$BUILD_STATUS" == "failed" && -f "$RUNNER_TEMP/swift-build.log" ]]; then
+              echo ""
+              echo "<details><summary>Swift build failure output</summary>"
+              echo ""
+              echo '```'
+              tail -n 100 "$RUNNER_TEMP/swift-build.log"
+              echo '```'
+              echo "</details>"
+            fi
+          } > "$BODY_FILE"
+
+          # Skip pushing if an open PR for this branch already targets the exact same revision
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number,title --jq '.[0].number // empty')"
+          if [[ -n "$EXISTING_PR" ]]; then
+            git fetch origin "$BRANCH" --depth=1 || true
+            if git diff --quiet "origin/${BRANCH}" -- swift/vibo-cohere-helper/Package.swift swift/vibo-cohere-helper/Package.resolved 2>/dev/null; then
+              echo "Open PR #${EXISTING_PR} already targets ${TARGET_SHORT}; nothing to update."
+              echo "Open PR #${EXISTING_PR} already targets \`${TARGET_SHORT}\`." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add swift/vibo-cohere-helper/Package.swift swift/vibo-cohere-helper/Package.resolved
+          git commit -m "$TITLE"
+          git push --force origin "$BRANCH"
+
+          if [[ -n "$EXISTING_PR" ]]; then
+            gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file "$BODY_FILE"
+            echo "Updated PR #${EXISTING_PR} to \`${TARGET_SHORT}\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            DRAFT_FLAG=()
+            if [[ "$BUILD_STATUS" == "failed" ]]; then
+              DRAFT_FLAG=(--draft)
+            fi
+            PR_URL="$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE" "${DRAFT_FLAG[@]}")"
+            echo "Opened PR: ${PR_URL}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "$BUILD_STATUS" == "failed" ]]; then
+            echo "::error::vibo-cohere-helper failed to compile against cohere-metal ${TARGET_SHORT}; see draft PR for details."
+            exit 1
+          fi
