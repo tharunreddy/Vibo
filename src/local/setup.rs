@@ -30,6 +30,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const COHERE_METAL_REPO: &str = "https://github.com/BradleyFarquharson/cohere-metal.git";
 pub const COHERE_METAL_REV: &str = env!("COHERE_METAL_REV");
 const KAPITSA_BREW_FORMULA: &str = "nace-ai/tap/kapitsa";
+const PYTHON_BREW_FORMULA: &str = "python@3.13";
+const MIN_PYTHON_MINOR: u32 = 10;
+const MAX_PYTHON_MINOR: u32 = 14;
 const MIN_MACOS_MAJOR_FOR_METAL4: u32 = 26;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CANCEL_TERM_GRACE: Duration = Duration::from_secs(2);
@@ -298,6 +301,7 @@ fn run_setup_pipeline(
 
     let need_helper = cohere_helper::find_helper_binary().is_none();
     let need_cohere_weights = !settings::cohere_model_dir_is_ready(&model_dir);
+    let need_python = need_cohere_weights && find_python_binary().is_none();
     let need_kapitsa_cli = uses_managed_kapitsa
         && !kapitsa_running_with_model
         && KapitsaManager::find_kapitsa_binary().is_none();
@@ -312,6 +316,7 @@ fn run_setup_pipeline(
 
     tracing::info!(
         need_helper,
+        need_python,
         need_cohere_weights,
         need_kapitsa_cli,
         need_kapitsa_model,
@@ -325,6 +330,7 @@ fn run_setup_pipeline(
     let log_path = LocalSetupManager::log_file_path();
     let mut step_index = 0usize;
     let total_steps = usize::from(need_helper)
+        + usize::from(need_python)
         + usize::from(need_cohere_weights)
         + usize::from(need_kapitsa_cli)
         + usize::from(need_kapitsa_model);
@@ -337,6 +343,16 @@ fn run_setup_pipeline(
             on_event,
         );
         build_dev_cohere_helper(&log_path, cancel, active_pid)?;
+    }
+
+    if need_python {
+        step_index += 1;
+        mgr.set_progress(
+            run_id,
+            format!("({step_index}/{total_steps}) Installing Python 3.13 for Cohere export…"),
+            on_event,
+        );
+        install_python_via_homebrew(&log_path, cancel, active_pid)?;
     }
 
     if need_cohere_weights {
@@ -459,7 +475,8 @@ fn export_cohere_metal_weights(
     })?;
     let python = find_python_binary().ok_or_else(|| {
         SetupError::Failed(
-            "Python 3 is required to export Cohere Metal weights (install python3)".to_string(),
+            "Python 3.10–3.14 is required to export Cohere Metal weights (brew install python@3.13)"
+                .to_string(),
         )
     })?;
 
@@ -616,6 +633,46 @@ fn export_cohere_metal_weights(
         ));
     }
 
+    Ok(())
+}
+
+fn install_python_via_homebrew(
+    log_path: &Path,
+    cancel: &AtomicBool,
+    active_pid: &AtomicU32,
+) -> Result<(), SetupError> {
+    let brew = find_brew_binary().ok_or_else(|| {
+        SetupError::Failed(
+            "Python 3.10–3.14 (or Homebrew to auto-install python@3.13) is required to export Cohere Metal weights"
+                .to_string(),
+        )
+    })?;
+
+    let mut cmd = Command::new(&brew);
+    cmd.args(["install", PYTHON_BREW_FORMULA])
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        .env("NONINTERACTIVE", "1");
+
+    run_cancellable_command(
+        "brew-install-python",
+        &mut cmd,
+        log_path,
+        cancel,
+        active_pid,
+    )
+    .map_err(|e| {
+        map_step_err(
+            e,
+            "Failed to install Python 3.13 via Homebrew (check local-setup.log)",
+        )
+    })?;
+
+    if find_python_binary().is_none() {
+        return Err(SetupError::Failed(
+            "Compatible Python 3.10–3.14 not found after Homebrew install".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -846,27 +903,46 @@ fn find_swift_binary() -> Option<PathBuf> {
 }
 
 fn find_python_binary() -> Option<PathBuf> {
-    let names = ["python3.12", "python3.13", "python3.11", "python3"];
+    let names = [
+        "python3.12",
+        "python3.13",
+        "python3.11",
+        "python3.14",
+        "python3.10",
+        "python3",
+    ];
     let dirs = [
         "/opt/homebrew/bin",
+        "/opt/homebrew/opt/python@3.12/bin",
+        "/opt/homebrew/opt/python@3.13/bin",
+        "/opt/homebrew/opt/python@3.11/bin",
+        "/opt/homebrew/opt/python@3.14/bin",
+        "/opt/homebrew/opt/python@3.10/bin",
         "/usr/local/bin",
+        "/usr/local/opt/python@3.12/bin",
+        "/usr/local/opt/python@3.13/bin",
+        "/usr/local/opt/python@3.11/bin",
+        "/usr/local/opt/python@3.14/bin",
+        "/usr/local/opt/python@3.10/bin",
         "/Library/Frameworks/Python.framework/Versions/3.12/bin",
         "/Library/Frameworks/Python.framework/Versions/3.13/bin",
         "/Library/Frameworks/Python.framework/Versions/3.11/bin",
+        "/Library/Frameworks/Python.framework/Versions/3.14/bin",
+        "/Library/Frameworks/Python.framework/Versions/3.10/bin",
         "/Library/Frameworks/Python.framework/Versions/Current/bin",
         "/usr/bin",
     ];
     for name in names {
         for dir in dirs {
             let candidate = Path::new(dir).join(name);
-            if candidate.is_file() && python_works(&candidate) {
+            if candidate.is_file() && python_supports_cohere_export(&candidate) {
                 return Some(candidate);
             }
         }
         if let Some(path_env) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_env) {
                 let candidate = dir.join(name);
-                if candidate.is_file() && python_works(&candidate) {
+                if candidate.is_file() && python_supports_cohere_export(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -875,14 +951,34 @@ fn find_python_binary() -> Option<PathBuf> {
     None
 }
 
-fn python_works(bin: &Path) -> bool {
-    Command::new(bin)
-        .arg("--version")
+fn python_supports_cohere_export(bin: &Path) -> bool {
+    let Ok(output) = Command::new(bin)
+        .args([
+            "-c",
+            "import sys, venv; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
+        ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    parse_python_major_minor(&String::from_utf8_lossy(&output.stdout))
+        .is_some_and(|(major, minor)| is_supported_python_version(major, minor))
+}
+
+fn parse_python_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn is_supported_python_version(major: u32, minor: u32) -> bool {
+    major == 3 && (MIN_PYTHON_MINOR..=MAX_PYTHON_MINOR).contains(&minor)
 }
 
 fn macos_major_version() -> Option<u32> {
@@ -947,6 +1043,22 @@ mod tests {
         assert_eq!(parse_macos_major_version("27.2.1"), Some(27));
         assert_eq!(parse_macos_major_version("15.4"), Some(15));
         assert_eq!(parse_macos_major_version(""), None);
+    }
+
+    #[test]
+    fn validates_supported_python_versions_for_cohere_export() {
+        assert_eq!(parse_python_major_minor("3.13\n"), Some((3, 13)));
+        assert_eq!(parse_python_major_minor("3.9.6"), Some((3, 9)));
+        assert_eq!(parse_python_major_minor("invalid"), None);
+
+        assert!(!is_supported_python_version(2, 7));
+        assert!(!is_supported_python_version(3, 9));
+        assert!(is_supported_python_version(3, 10));
+        assert!(is_supported_python_version(3, 11));
+        assert!(is_supported_python_version(3, 12));
+        assert!(is_supported_python_version(3, 13));
+        assert!(is_supported_python_version(3, 14));
+        assert!(!is_supported_python_version(3, 15));
     }
 
     #[test]

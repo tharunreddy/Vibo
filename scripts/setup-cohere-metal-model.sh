@@ -65,17 +65,67 @@ if [[ "$FORCE" -eq 0 && -f "$OUT_DIR/weights.bin" && -f "$OUT_DIR/index.json" &&
     exit 0
 fi
 
-# Prefer Python 3.12/3.13/3.11 if available (PyTorch wheels sometimes lag bleeding-edge Python).
-PYTHON_BIN=""
-for candidate in python3.12 python3.13 python3.11 python3; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-        PYTHON_BIN="$(command -v "$candidate")"
-        break
+# Prefer Python 3.12/3.13/3.11/3.14/3.10 (Apple's /usr/bin/python3 3.9 and bleeding-edge 3.15+
+# often fail PyTorch/NumPy/SciPy wheel resolution).
+python_supports_export() {
+    local bin="$1"
+    "$bin" -c 'import sys, venv; sys.exit(0 if (sys.version_info.major == 3 and 10 <= sys.version_info.minor <= 14) else 1)' >/dev/null 2>&1
+}
+
+find_compatible_python() {
+    local candidate path dir
+    for candidate in python3.12 python3.13 python3.11 python3.14 python3.10 python3; do
+        for dir in \
+            /opt/homebrew/bin \
+            /opt/homebrew/opt/python@3.12/bin \
+            /opt/homebrew/opt/python@3.13/bin \
+            /opt/homebrew/opt/python@3.11/bin \
+            /opt/homebrew/opt/python@3.14/bin \
+            /opt/homebrew/opt/python@3.10/bin \
+            /usr/local/bin \
+            /usr/local/opt/python@3.12/bin \
+            /usr/local/opt/python@3.13/bin \
+            /usr/local/opt/python@3.11/bin \
+            /usr/local/opt/python@3.14/bin \
+            /usr/local/opt/python@3.10/bin \
+            /Library/Frameworks/Python.framework/Versions/3.12/bin \
+            /Library/Frameworks/Python.framework/Versions/3.13/bin \
+            /Library/Frameworks/Python.framework/Versions/3.11/bin \
+            /Library/Frameworks/Python.framework/Versions/3.14/bin \
+            /Library/Frameworks/Python.framework/Versions/3.10/bin \
+            /Library/Frameworks/Python.framework/Versions/Current/bin; do
+            path="$dir/$candidate"
+            if [[ -x "$path" ]] && python_supports_export "$path"; then
+                echo "$path"
+                return 0
+            fi
+        done
+        if path="$(command -v "$candidate" 2>/dev/null)" && python_supports_export "$path"; then
+            echo "$path"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PYTHON_BIN="$(find_compatible_python || true)"
+if [[ -z "$PYTHON_BIN" ]]; then
+    BREW_BIN="$(command -v brew 2>/dev/null || true)"
+    if [[ -z "$BREW_BIN" && -x /opt/homebrew/bin/brew ]]; then
+        BREW_BIN="/opt/homebrew/bin/brew"
+    elif [[ -z "$BREW_BIN" && -x /usr/local/bin/brew ]]; then
+        BREW_BIN="/usr/local/bin/brew"
     fi
-done
+    if [[ -n "$BREW_BIN" ]]; then
+        echo "==> Installing Python 3.13 via Homebrew for Cohere Metal export..."
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 NONINTERACTIVE=1 "$BREW_BIN" install python@3.13
+        PYTHON_BIN="$(find_compatible_python || true)"
+    fi
+fi
 
 if [[ -z "$PYTHON_BIN" ]]; then
-    echo "Error: python3 is required for the one-time Cohere Metal model export."
+    echo "Error: Python 3.10–3.14 (with venv) is required for the one-time Cohere Metal model export."
+    echo "       Install via Homebrew: brew install python@3.13"
     exit 1
 fi
 

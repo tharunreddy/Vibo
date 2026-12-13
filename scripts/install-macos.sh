@@ -5,6 +5,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Vibo"
 BUNDLE_ID="io.github.tharunreddy.vibo"
 INSTALL_PATH="/Applications/${APP_NAME}.app"
+MIN_RUST_MAJOR=1
+MIN_RUST_MINOR=85
 
 RESET_TCC=1
 while [[ $# -gt 0 ]]; do
@@ -27,6 +29,81 @@ done
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
+rust_version_ok() {
+    local ver major minor
+    ver="$(rustc --version 2>/dev/null | awk '{print $2}')"
+    major="${ver%%.*}"
+    minor="${ver#*.}"
+    minor="${minor%%.*}"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] && \
+        { [[ "$major" -gt "$MIN_RUST_MAJOR" ]] || { [[ "$major" -eq "$MIN_RUST_MAJOR" ]] && [[ "$minor" -ge "$MIN_RUST_MINOR" ]]; }; }
+}
+
+prompt_yes_no() {
+    local prompt="$1"
+    local reply=""
+    if [[ ! -t 0 ]]; then
+        return 1
+    fi
+    read -r -p "$prompt " reply || return 1
+    [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+preflight_checks() {
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        echo "Error: ${APP_NAME} is a native macOS application and can only be installed on macOS."
+        exit 1
+    fi
+
+    if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find codesign >/dev/null 2>&1; then
+        echo "Error: Xcode Command Line Tools are required to build and sign ${APP_NAME}."
+        if prompt_yes_no "Launch 'xcode-select --install' now? [y/N]"; then
+            xcode-select --install || true
+            echo "Finish the Xcode Command Line Tools installer, then re-run ./scripts/install-macos.sh."
+        else
+            echo "Install them with: xcode-select --install"
+        fi
+        exit 1
+    fi
+
+    for tool in codesign sips iconutil python3; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Error: Required macOS tool '$tool' not found (install/repair Xcode Command Line Tools)."
+            exit 1
+        fi
+    done
+
+    if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+        echo "Rust (${MIN_RUST_MAJOR}.${MIN_RUST_MINOR}+) is required to build ${APP_NAME} (Rust Edition 2024)."
+        if prompt_yes_no "Install Rust via rustup now? [y/N]"; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            export PATH="$HOME/.cargo/bin:$PATH"
+        else
+            echo "Install Rust with:"
+            echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+            exit 1
+        fi
+    fi
+
+    if ! rust_version_ok; then
+        local current_ver
+        current_ver="$(rustc --version 2>/dev/null || echo "unknown")"
+        echo "Rust ${MIN_RUST_MAJOR}.${MIN_RUST_MINOR}+ is required for Edition 2024 (found: ${current_ver})."
+        if command -v rustup >/dev/null 2>&1 && prompt_yes_no "Run 'rustup update stable' now? [y/N]"; then
+            rustup update stable
+            if ! rust_version_ok; then
+                echo "Error: Rust is still below ${MIN_RUST_MAJOR}.${MIN_RUST_MINOR} after update ($(rustc --version 2>/dev/null || echo "unknown"))."
+                exit 1
+            fi
+        else
+            echo "Update Rust with: rustup update stable"
+            exit 1
+        fi
+    fi
+}
+
+preflight_checks
+
 echo "==> Building ${APP_NAME} (release)..."
 cd "$ROOT_DIR"
 cargo build --release
@@ -40,6 +117,8 @@ fi
 HELPER_PKG="$ROOT_DIR/swift/vibo-cohere-helper"
 HELPER_BIN=""
 HELPER_BUNDLE=""
+OS_VER="$(sw_vers -productVersion 2>/dev/null || echo "0")"
+OS_MAJOR="${OS_VER%%.*}"
 SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo "0")"
 SDK_MAJOR="${SDK_VER%%.*}"
 if [[ -d "$HELPER_PKG" ]] && command -v swift >/dev/null 2>&1 && [[ "$(uname -m)" == "arm64" ]] && [[ "$SDK_MAJOR" =~ ^[0-9]+$ ]] && [[ "$SDK_MAJOR" -ge 26 ]]; then
@@ -52,8 +131,12 @@ if [[ -d "$HELPER_PKG" ]] && command -v swift >/dev/null 2>&1 && [[ "$(uname -m)
     if [[ -d "$SWIFT_BIN_DIR/cohere-metal_CohereMetal.bundle" ]]; then
         HELPER_BUNDLE="$SWIFT_BIN_DIR/cohere-metal_CohereMetal.bundle"
     fi
+elif [[ "$(uname -m)" == "arm64" ]] && [[ "$OS_MAJOR" =~ ^[0-9]+$ ]] && [[ "$OS_MAJOR" -ge 26 ]]; then
+    echo "WARNING: Skipping vibo-cohere-helper build (Local Mode will be unavailable)." >&2
+    echo "         Your Mac runs macOS ${OS_VER}, but the active Xcode/CLT SDK is ${SDK_VER} (needs 26+) or 'swift' is missing." >&2
+    echo "         Update Xcode / Command Line Tools (or check 'xcode-select -p'), then re-run ./scripts/install-macos.sh." >&2
 else
-    echo "==> Skipping vibo-cohere-helper build (Local Mode requires Apple Silicon + macOS 26+ SDK; detected SDK ${SDK_VER})"
+    echo "==> Skipping vibo-cohere-helper build (Local Mode requires Apple Silicon + macOS 26+ SDK; detected $(uname -m), macOS ${OS_VER}, SDK ${SDK_VER})"
 fi
 
 echo "==> Generating macOS app icon (${APP_NAME}.icns)..."
@@ -193,5 +276,9 @@ fi
 
 echo "==> Installed to ${INSTALL_PATH} ($(du -sh "$INSTALL_PATH" | awk '{print $1}'))"
 echo "==> Launching ${APP_NAME}..."
-echo "    (Select Engine → Local in the menu bar to automatically set up Cohere Metal + Kapitsa.)"
+if [[ -n "$HELPER_BIN" ]]; then
+    echo "    (Select Engine → Local in the menu bar to automatically set up Cohere Metal + Kapitsa.)"
+else
+    echo "    (Cloud Mode ready — click the Vibo menu bar icon and choose Set Gemini API Key…)"
+fi
 open -a "$INSTALL_PATH"
