@@ -205,11 +205,6 @@ impl Settings {
         default_cohere_metal_dir()
     }
 
-    /// Returns `true` when the exported `cohere-metal` bundle contains its required model files.
-    pub fn local_asr_model_ready(&self) -> bool {
-        cohere_model_dir_is_ready(&self.effective_local_asr_model_dir())
-    }
-
     /// Returns the effective Cohere Transcribe language code (`"en"` by default).
     pub fn effective_local_asr_language(&self) -> &str {
         let trimmed = self.local_asr_language.trim();
@@ -227,6 +222,12 @@ impl Settings {
         } else {
             self.local_kapitsa_port
         }
+    }
+
+    /// Returns `true` when Vibo should auto-manage a local Kapitsa sidecar on `local_kapitsa_port`
+    /// (i.e. no custom `local_kapitsa_base_url` override is configured).
+    pub fn uses_managed_kapitsa(&self) -> bool {
+        self.local_kapitsa_base_url.trim().is_empty()
     }
 
     /// Returns the effective Kapitsa OpenAI-compatible base URL.

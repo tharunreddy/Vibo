@@ -67,7 +67,7 @@ impl Sidecar {
         })
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
     }
@@ -90,14 +90,13 @@ impl Sidecar {
     /// Stops the sidecar: `SIGTERM` → grace wait → `SIGKILL` to the full process group.
     pub fn shutdown(&mut self) {
         let Some(mut child) = self.child.take() else {
-            self.remove_pid_file();
             return;
         };
 
         let pid = child.id();
         if matches!(child.try_wait(), Ok(Some(_))) {
             tracing::info!(sidecar = self.name, pid, "Sidecar had already exited");
-            self.remove_pid_file();
+            self.remove_pid_file(pid);
             return;
         }
 
@@ -127,12 +126,26 @@ impl Sidecar {
             tracing::info!(sidecar = self.name, pid, "Sidecar terminated cleanly");
         }
 
-        self.remove_pid_file();
+        self.remove_pid_file(pid);
     }
 
-    fn remove_pid_file(&self) {
-        if let Some(path) = &self.pid_file
-            && let Err(e) = std::fs::remove_file(path)
+    fn remove_pid_file(&self, expected_pid: u32) {
+        let Some(path) = &self.pid_file else {
+            return;
+        };
+        if let Ok(contents) = std::fs::read_to_string(path)
+            && let Ok(file_pid) = contents.trim().parse::<u32>()
+            && file_pid != expected_pid
+        {
+            tracing::debug!(
+                path = %path.display(),
+                expected_pid,
+                file_pid,
+                "Skipping PID file removal; owned by a newer sidecar"
+            );
+            return;
+        }
+        if let Err(e) = std::fs::remove_file(path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(path = %path.display(), error = %e, "Failed to remove PID file");
@@ -185,10 +198,37 @@ fn send_signal(_child: &Child, _signal: i32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Verifies that a process command line matches an expected sidecar `serve --port` invocation
+/// using exact whitespace-separated tokens (preventing substring false positives like `1312` vs `13122`).
+fn matches_orphan_command(cmd: &str, binary_hint: &str, port: Option<u16>) -> bool {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let matches_binary = binary_hint.is_empty()
+        || tokens.iter().any(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            let hint = binary_hint.to_ascii_lowercase();
+            lower == hint || lower.ends_with(&format!("/{hint}"))
+        });
+    if !matches_binary || !tokens.contains(&"serve") {
+        return false;
+    }
+    match port {
+        Some(p) => {
+            let port_str = p.to_string();
+            tokens
+                .windows(2)
+                .any(|w| w[0] == "--port" && w[1] == port_str)
+        }
+        None => tokens.windows(2).any(|w| w[0] == "--port"),
+    }
+}
+
 /// Reaps a sidecar left running by an earlier crashed Vibo instance, only if the PID
-/// still matches a `serve` command listening on `--port <port>`.
+/// still matches a `<binary_hint> serve --port ...` command.
 #[cfg(unix)]
-pub fn reap_orphan(name: &str, pid_file: &Path, port: u16) {
+pub fn reap_orphan(name: &str, binary_hint: &str, pid_file: &Path, port: Option<u16>) {
     let Ok(contents) = std::fs::read_to_string(pid_file) else {
         return;
     };
@@ -206,9 +246,9 @@ pub fn reap_orphan(name: &str, pid_file: &Path, port: u16) {
     };
 
     let command_line = process_command_line(pid);
-    let is_our_server = command_line.as_deref().is_some_and(|cmd| {
-        cmd.split_whitespace().any(|arg| arg == "serve") && cmd.contains(&format!("--port {port}"))
-    });
+    let is_our_server = command_line
+        .as_deref()
+        .is_some_and(|cmd| matches_orphan_command(cmd, binary_hint, port));
     if !is_our_server {
         remove();
         return;
@@ -245,7 +285,7 @@ pub fn reap_orphan(name: &str, pid_file: &Path, port: u16) {
 }
 
 #[cfg(not(unix))]
-pub fn reap_orphan(_name: &str, _pid_file: &Path, _port: u16) {}
+pub fn reap_orphan(_name: &str, _binary_hint: &str, _pid_file: &Path, _port: Option<u16>) {}
 
 #[cfg(unix)]
 fn process_command_line(pid: u32) -> Option<String> {
@@ -364,12 +404,44 @@ mod tests {
         let mut unrelated = Command::new("sleep").arg("300").spawn().unwrap();
         write_pid_file(&pid_file, unrelated.id());
 
-        reap_orphan("test-unrelated", &pid_file, 54331);
+        reap_orphan("test-unrelated", "kapitsa", &pid_file, Some(54331));
 
         assert!(matches!(unrelated.try_wait(), Ok(None)));
         assert!(!pid_file.exists());
         let _ = unrelated.kill();
         let _ = unrelated.wait();
+    }
+
+    #[test]
+    fn orphan_command_matcher_uses_exact_port_and_binary_tokens() {
+        let cmd = "/opt/homebrew/bin/kapitsa serve --model qwen3.6-35b-a3b --host 127.0.0.1 --port 13122 --disk-cache 0";
+        assert!(matches_orphan_command(cmd, "kapitsa", Some(13122)));
+        assert!(matches_orphan_command(cmd, "kapitsa", None));
+        assert!(!matches_orphan_command(cmd, "kapitsa", Some(1312)));
+        assert!(!matches_orphan_command(cmd, "other", Some(13122)));
+        assert!(!matches_orphan_command(
+            "/usr/bin/python3 serve --port 13122",
+            "kapitsa",
+            Some(13122)
+        ));
+    }
+
+    #[test]
+    fn shutdown_does_not_remove_pid_file_overwritten_by_newer_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("race.log");
+        let pid_file = dir.path().join("race.pid");
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 300");
+        let mut sidecar =
+            Sidecar::spawn("test-race", &mut cmd, &log, Some(pid_file.clone())).unwrap();
+
+        // Simulate a newer sidecar overwriting the PID file concurrently.
+        write_pid_file(&pid_file, 999_999);
+
+        sidecar.shutdown();
+        assert_eq!(std::fs::read_to_string(&pid_file).unwrap().trim(), "999999");
     }
 
     #[test]

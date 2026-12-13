@@ -1,7 +1,7 @@
 //! Gemini Transcribe Live 1 (`gemini-transcribe-live-1`) streaming ASR provider.
 //!
 //! Features:
-//! - Smart Mode (`mode: "SMART"`) cumulative transcript replacement & Verbatim mode
+//! - Smart Mode (`mode: "SMART"`) cumulative transcript replacement
 //! - Optional `languageCodes` (omitted when empty for automatic 88-language detection)
 //! - Up to 1,000 `customVocabulary` biasing terms
 //! - Manual VAD (`activityStart` → 100–200 ms coalesced PCM16LE frames → `activityEnd`)
@@ -66,27 +66,19 @@ fn standby_pool() -> &'static Arc<StandbyPool> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TranscriptionMode {
-    Verbatim,
     #[default]
     Smart,
 }
 
 impl TranscriptionMode {
-    #[allow(dead_code)]
-    pub fn from_smart_enabled(enabled: bool) -> Self {
-        if enabled { Self::Smart } else { Self::Verbatim }
-    }
-
     pub fn as_api_str(self) -> &'static str {
         match self {
-            Self::Verbatim => "VERBATIM",
             Self::Smart => "SMART",
         }
     }
 
     pub fn as_label(self) -> &'static str {
         match self {
-            Self::Verbatim => "verbatim",
             Self::Smart => "smart",
         }
     }
@@ -501,7 +493,6 @@ impl GeminiProtocol {
 
     fn apply_final_transcription(&mut self, text: &str) {
         match self.mode {
-            TranscriptionMode::Verbatim => append_utterance(&mut self.final_text, text),
             // In SMART mode, Gemini sends the cumulative rewritten session transcript.
             TranscriptionMode::Smart => {
                 self.final_text = text.trim().to_string();

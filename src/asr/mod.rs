@@ -42,7 +42,7 @@ pub struct AsrResult {
     pub timings: AsrTimings,
 }
 
-/// One active cloud transcription session.
+/// One active transcription session (Cloud or Local).
 pub trait AsrSession: Send {
     /// Feeds 16 kHz mono f32 samples (-1.0..=1.0) into the session.
     fn feed_pcm(&self, samples: &[f32]) -> Result<(), String>;
@@ -55,11 +55,16 @@ pub trait AsrSession: Send {
     fn cancel(self: Box<Self>);
 }
 
-/// Pluggable cloud ASR backend.
+/// Pluggable ASR backend (Cloud or Local).
 pub trait AsrProvider: Send + Sync {
     fn id(&self) -> &'static str;
     fn model(&self) -> &str;
     fn mode_label(&self) -> &'static str;
+
+    /// Returns a human-readable warning if this provider is missing local prerequisites.
+    fn readiness_warning(&self) -> Option<String> {
+        None
+    }
 
     fn start_session(
         &self,

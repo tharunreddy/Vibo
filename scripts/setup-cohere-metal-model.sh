@@ -17,6 +17,10 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --out)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --out requires a directory path"
+                exit 1
+            fi
             OUT_DIR="$2"
             shift 2
             ;;

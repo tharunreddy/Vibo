@@ -226,6 +226,7 @@ struct TrayInner {
     status_item: Retained<NSStatusItem>,
     target: Retained<ViboMenuTarget>,
     last_icon: Cell<Option<(TrayIconState, bool)>>,
+    kapitsa_root: RefCell<Option<Retained<NSMenuItem>>>,
 }
 
 thread_local! {
@@ -277,6 +278,34 @@ fn make_header(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
     };
     item.setEnabled(false);
     item
+}
+
+fn build_kapitsa_submenu(
+    mtm: MainThreadMarker,
+    t: &ViboMenuTarget,
+    models: &[String],
+    active_model: &str,
+) -> Retained<NSMenu> {
+    let has_exact_match = models.iter().any(|m| m.eq_ignore_ascii_case(active_model));
+    let kap_menu = NSMenu::new(mtm);
+    kap_menu.setAutoenablesItems(false);
+    for (idx, model_id) in models.iter().enumerate() {
+        let checked = if has_exact_match {
+            model_id.eq_ignore_ascii_case(active_model)
+        } else {
+            KapitsaManager::model_matches(model_id, active_model)
+        };
+        kap_menu.addItem(&make_item(
+            mtm,
+            model_id,
+            "",
+            TAG_KAPITSA_MODEL_BASE + idx as isize,
+            t,
+            true,
+            checked,
+        ));
+    }
+    kap_menu
 }
 
 fn build_mic_submenu(
@@ -489,6 +518,26 @@ pub fn init_on_main(mtm: MainThreadMarker, on_action: Arc<dyn Fn(TrayAction) + S
             status_item,
             target,
             last_icon: Cell::new(Some((TrayIconState::Idle, false))),
+            kapitsa_root: RefCell::new(None),
+        });
+    });
+}
+
+/// Updates the Kapitsa Model submenu in-place on the main thread so newly discovered models
+/// appear immediately even while the menu bar dropdown is currently open.
+pub fn update_kapitsa_models(models: Vec<String>, active_model: String) {
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        TRAY.with(|slot| {
+            let borrow = slot.borrow();
+            let Some(inner) = borrow.as_ref() else { return };
+            *inner.target.ivars().kapitsa_models.borrow_mut() = models.clone();
+            if let Some(kap_root) = inner.kapitsa_root.borrow().as_ref() {
+                let kap_menu = build_kapitsa_submenu(mtm, &inner.target, &models, &active_model);
+                kap_root.setSubmenu(Some(&kap_menu));
+            }
         });
     });
 }
@@ -633,6 +682,7 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
     menu.addItem(&engine_root);
 
     // Mode-specific controls
+    *inner.kapitsa_root.borrow_mut() = None;
     match s.engine {
         DictationEngine::Cloud => {
             let vocab_count = settings::normalize_custom_vocabulary(
@@ -668,32 +718,12 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
 
             *t.ivars().kapitsa_models.borrow_mut() = snap.kapitsa_models.clone();
             let active_model = s.effective_kapitsa_model();
-            let has_exact_match = snap
-                .kapitsa_models
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(active_model));
-            let kap_menu = NSMenu::new(mtm);
-            kap_menu.setAutoenablesItems(false);
-            for (idx, model_id) in snap.kapitsa_models.iter().enumerate() {
-                let checked = if has_exact_match {
-                    model_id.eq_ignore_ascii_case(active_model)
-                } else {
-                    KapitsaManager::model_matches(model_id, active_model)
-                };
-                kap_menu.addItem(&make_item(
-                    mtm,
-                    model_id,
-                    "",
-                    TAG_KAPITSA_MODEL_BASE + idx as isize,
-                    t,
-                    true,
-                    checked,
-                ));
-            }
+            let kap_menu = build_kapitsa_submenu(mtm, t, &snap.kapitsa_models, active_model);
             let kap_root = make_header(mtm, &format!("Kapitsa Model ({active_model})"));
             kap_root.setEnabled(true);
             kap_root.setSubmenu(Some(&kap_menu));
             menu.addItem(&kap_root);
+            *inner.kapitsa_root.borrow_mut() = Some(kap_root);
         }
     }
 
@@ -960,6 +990,51 @@ pub fn prompt_api_key_on_main(current_key: String, on_save: impl FnOnce(String) 
     });
 }
 
+fn make_scrollable_text_view(
+    mtm: MainThreadMarker,
+    size: NSSize,
+    font_size: f64,
+    initial_text: &str,
+) -> (Retained<NSScrollView>, Retained<NSTextView>) {
+    let scroll =
+        NSScrollView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(0.0, 0.0), size));
+    scroll.setBorderType(NSBorderType::BezelBorder);
+    scroll.setHasVerticalScroller(true);
+    scroll.setAutohidesScrollers(true);
+    scroll.setDrawsBackground(true);
+
+    let content_size = scroll.contentSize();
+    let text_view = NSTextView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::new(0.0, 0.0), content_size),
+    );
+    text_view.setEditable(true);
+    text_view.setSelectable(true);
+    text_view.setRichText(false);
+    text_view.setImportsGraphics(false);
+    text_view.setAllowsUndo(true);
+    text_view.setAutomaticQuoteSubstitutionEnabled(false);
+    text_view.setAutomaticDashSubstitutionEnabled(false);
+    text_view.setAutomaticTextReplacementEnabled(false);
+    text_view.setAutomaticSpellingCorrectionEnabled(false);
+    text_view.setContinuousSpellCheckingEnabled(false);
+    text_view.setDrawsBackground(true);
+    text_view.setFont(Some(&NSFont::systemFontOfSize(font_size)));
+    text_view.setTextContainerInset(NSSize::new(6.0, 6.0));
+    text_view.setMinSize(NSSize::new(0.0, content_size.height));
+    text_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
+    text_view.setVerticallyResizable(true);
+    text_view.setHorizontallyResizable(false);
+    text_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    if let Some(container) = unsafe { text_view.textContainer() } {
+        container.setContainerSize(NSSize::new(content_size.width, f64::MAX));
+        container.setWidthTracksTextView(true);
+    }
+    text_view.setString(&NSString::from_str(initial_text));
+    scroll.setDocumentView(Some(&text_view));
+    (scroll, text_view)
+}
+
 /// Shows a native modal alert to edit custom vocabulary phrases (one per line or comma-separated).
 pub fn prompt_custom_vocabulary_on_main(
     current_words: Vec<String>,
@@ -987,43 +1062,8 @@ pub fn prompt_custom_vocabulary_on_main(
         let save_btn = alert.addButtonWithTitle(&NSString::from_str("Save"));
         let _cancel_btn = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
 
-        let scroll_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(380.0, 180.0));
-        let scroll = NSScrollView::initWithFrame(mtm.alloc(), scroll_frame);
-        scroll.setBorderType(NSBorderType::BezelBorder);
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
-        scroll.setDrawsBackground(true);
-
-        let content_size = scroll.contentSize();
-        let text_view = NSTextView::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 0.0), content_size),
-        );
-        text_view.setEditable(true);
-        text_view.setSelectable(true);
-        text_view.setRichText(false);
-        text_view.setImportsGraphics(false);
-        text_view.setAllowsUndo(true);
-        text_view.setAutomaticQuoteSubstitutionEnabled(false);
-        text_view.setAutomaticDashSubstitutionEnabled(false);
-        text_view.setAutomaticTextReplacementEnabled(false);
-        text_view.setAutomaticSpellingCorrectionEnabled(false);
-        text_view.setContinuousSpellCheckingEnabled(false);
-        text_view.setDrawsBackground(true);
-        text_view.setFont(Some(&NSFont::systemFontOfSize(13.0)));
-        text_view.setTextContainerInset(NSSize::new(6.0, 6.0));
-        text_view.setMinSize(NSSize::new(0.0, content_size.height));
-        text_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
-        text_view.setVerticallyResizable(true);
-        text_view.setHorizontallyResizable(false);
-        text_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        if let Some(container) = unsafe { text_view.textContainer() } {
-            container.setContainerSize(NSSize::new(content_size.width, f64::MAX));
-            container.setWidthTracksTextView(true);
-        }
-        text_view.setString(&NSString::from_str(&initial_text));
-
-        scroll.setDocumentView(Some(&text_view));
+        let (scroll, text_view) =
+            make_scrollable_text_view(mtm, NSSize::new(380.0, 180.0), 13.0, &initial_text);
         alert.setAccessoryView(Some(&scroll));
         alert.layout();
         // Require ⌘↵ to submit so bare Return inserts a new line inside NSTextView.
@@ -1063,43 +1103,8 @@ pub fn prompt_post_process_prompt_on_main(
         let _reset_btn = alert.addButtonWithTitle(&NSString::from_str("Reset to Default"));
         let _cancel_btn = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
 
-        let scroll_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 260.0));
-        let scroll = NSScrollView::initWithFrame(mtm.alloc(), scroll_frame);
-        scroll.setBorderType(NSBorderType::BezelBorder);
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
-        scroll.setDrawsBackground(true);
-
-        let content_size = scroll.contentSize();
-        let text_view = NSTextView::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::new(0.0, 0.0), content_size),
-        );
-        text_view.setEditable(true);
-        text_view.setSelectable(true);
-        text_view.setRichText(false);
-        text_view.setImportsGraphics(false);
-        text_view.setAllowsUndo(true);
-        text_view.setAutomaticQuoteSubstitutionEnabled(false);
-        text_view.setAutomaticDashSubstitutionEnabled(false);
-        text_view.setAutomaticTextReplacementEnabled(false);
-        text_view.setAutomaticSpellingCorrectionEnabled(false);
-        text_view.setContinuousSpellCheckingEnabled(false);
-        text_view.setDrawsBackground(true);
-        text_view.setFont(Some(&NSFont::systemFontOfSize(12.5)));
-        text_view.setTextContainerInset(NSSize::new(6.0, 6.0));
-        text_view.setMinSize(NSSize::new(0.0, content_size.height));
-        text_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
-        text_view.setVerticallyResizable(true);
-        text_view.setHorizontallyResizable(false);
-        text_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        if let Some(container) = unsafe { text_view.textContainer() } {
-            container.setContainerSize(NSSize::new(content_size.width, f64::MAX));
-            container.setWidthTracksTextView(true);
-        }
-        text_view.setString(&NSString::from_str(&current_prompt));
-
-        scroll.setDocumentView(Some(&text_view));
+        let (scroll, text_view) =
+            make_scrollable_text_view(mtm, NSSize::new(460.0, 260.0), 12.5, &current_prompt);
         alert.setAccessoryView(Some(&scroll));
         alert.layout();
         save_btn.setKeyEquivalent(&NSString::from_str("\r"));

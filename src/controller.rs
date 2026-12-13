@@ -1,12 +1,13 @@
 //! Central dictation state machine coordinating hotkeys, audio capture, pluggable ASR,
 //! reliable cursor paste, native overlay, menu bar tray, and latency telemetry.
 
-use crate::asr::cohere_metal::{self, CohereHelperManager, CohereMetalProvider};
+use crate::asr::cohere_metal::CohereMetalProvider;
 use crate::asr::gemini_live::GeminiLiveProvider;
 use crate::asr::{AsrProvider, AsrSession};
 use crate::audio::capture::{ActiveCapture, TARGET_SAMPLE_RATE};
 use crate::audio::sound::{self, ChimeKind};
 use crate::hotkeys::{self, HotkeyAction, HotkeyService};
+use crate::local::cohere_helper::CohereHelperManager;
 use crate::local::kapitsa::KapitsaManager;
 use crate::macos::{autostart, overlay, permissions, tray};
 use crate::paste;
@@ -17,6 +18,7 @@ use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +54,7 @@ pub struct AppController {
     state: Mutex<State>,
     hotkeys: Mutex<Option<HotkeyService>>,
     monitor_notify: tokio::sync::Notify,
+    shutting_down: AtomicBool,
 }
 
 impl AppController {
@@ -62,18 +65,88 @@ impl AppController {
             state: Mutex::new(State::default()),
             hotkeys: Mutex::new(None),
             monitor_notify: tokio::sync::Notify::new(),
+            shutting_down: AtomicBool::new(false),
         })
     }
 
-    /// Initializes hotkeys, autostart, StandbyPool warmup, and initial tray snapshot.
+    /// Initializes hotkeys, autostart, orphan cleanup, StandbyPool/Local warmup, and tray UI.
     pub fn bootstrap(self: &Arc<Self>) {
         let s = self.settings_snapshot();
         autostart::set_launch_at_login(s.launch_at_login);
 
+        // Reap any Kapitsa server left orphaned by a prior crash or force-kill, even if
+        // Vibo is now starting in Cloud Mode.
+        self.rt.spawn_blocking(|| {
+            KapitsaManager::global().reap_orphan_blocking(None);
+        });
+
+        self.install_signal_handlers();
         self.try_init_hotkeys();
         self.warm_asr();
         self.refresh_tray();
         self.start_background_monitors();
+    }
+
+    fn install_signal_handlers(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.rt.spawn(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                let mut sigint = signal(SignalKind::interrupt()).ok();
+
+                tokio::select! {
+                    _ = async {
+                        if let Some(s) = sigterm.as_mut() {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        tracing::info!("Received SIGTERM; shutting down cleanly");
+                    }
+                    _ = async {
+                        if let Some(s) = sigint.as_mut() {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        tracing::info!("Received SIGINT; shutting down cleanly");
+                    }
+                }
+
+                if let Some(ctrl) = weak.upgrade() {
+                    ctrl.shutdown_and_terminate();
+                }
+            }
+        });
+    }
+
+    /// Gracefully cancels any active dictation, releases sidecar GPU/unified memory off the
+    /// main thread, and terminates the `NSApplication` run loop.
+    pub fn shutdown_and_terminate(self: &Arc<Self>) {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.cancel_current_inner(false);
+        crate::asr::gemini_live::clear_standby();
+
+        // Shut down local sidecars off the macOS main thread so the UI doesn't freeze while
+        // waiting for Kapitsa/Cohere to exit cleanly, then terminate NSApplication.
+        std::thread::Builder::new()
+            .name("vibo-shutdown".to_string())
+            .spawn(|| {
+                CohereHelperManager::global().shutdown();
+                KapitsaManager::global().shutdown();
+                DispatchQueue::main().exec_async(|| {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        NSApplication::sharedApplication(mtm).terminate(None);
+                    }
+                });
+            })
+            .ok();
     }
 
     pub fn settings_snapshot(&self) -> Settings {
@@ -134,22 +207,24 @@ impl AppController {
 
     fn refresh_kapitsa_models_async(self: &Arc<Self>) {
         let s = self.settings_snapshot();
-        let port = s.effective_kapitsa_port();
+        let base_url = s.effective_kapitsa_base_url();
+        let managed_local = s.uses_managed_kapitsa();
         let configured = s.effective_kapitsa_model().to_string();
         let ctrl = Arc::clone(self);
         self.rt.spawn(async move {
-            let discovered = KapitsaManager::list_available_models(port, &configured).await;
+            let discovered =
+                KapitsaManager::list_available_models(&base_url, managed_local, &configured).await;
             let changed = {
                 let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.kapitsa_models != discovered {
-                    st.kapitsa_models = discovered;
+                    st.kapitsa_models = discovered.clone();
                     true
                 } else {
                     false
                 }
             };
             if changed {
-                ctrl.refresh_tray();
+                tray::update_kapitsa_models(discovered, configured);
             }
         });
     }
@@ -268,19 +343,7 @@ impl AppController {
         let secure_input_warning = sec_active && !hotkeys::is_modifier_only_shortcut(&s.shortcut);
         let api_key_missing =
             s.engine == DictationEngine::Cloud && s.effective_api_key().is_empty();
-        let local_warning = if s.engine == DictationEngine::Local {
-            if cohere_metal::find_helper_binary().is_none() {
-                Some("Cohere helper missing (run install-macos.sh)".to_string())
-            } else if !s.local_asr_model_ready() {
-                Some("Cohere model not exported (run setup script)".to_string())
-            } else if KapitsaManager::find_kapitsa_binary().is_none() {
-                Some("Kapitsa not installed (`brew install nace-ai/tap/kapitsa`)".to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let local_warning = self.build_provider(&s).readiness_warning();
 
         tray::update(tray::TraySnapshot {
             icon_state,
@@ -376,35 +439,13 @@ impl AppController {
 
     fn start_dictation(self: &Arc<Self>) {
         let s = self.settings_snapshot();
-        match s.engine {
-            DictationEngine::Cloud => {
-                if s.effective_api_key().is_empty() {
-                    overlay::show_notice(
-                        "Set Gemini API Key in Vibo menu".into(),
-                        overlay::NoticeKind::Warning,
-                        s.overlay_position,
-                    );
-                    return;
-                }
-            }
-            DictationEngine::Local => {
-                if cohere_metal::find_helper_binary().is_none() {
-                    overlay::show_notice(
-                        "Cohere Metal helper missing".into(),
-                        overlay::NoticeKind::Error,
-                        s.overlay_position,
-                    );
-                    return;
-                }
-                if !s.local_asr_model_ready() {
-                    overlay::show_notice(
-                        "Export Cohere model first".into(),
-                        overlay::NoticeKind::Warning,
-                        s.overlay_position,
-                    );
-                    return;
-                }
-            }
+        if s.engine == DictationEngine::Cloud && s.effective_api_key().is_empty() {
+            overlay::show_notice(
+                "Set Gemini API Key in Vibo menu".into(),
+                overlay::NoticeKind::Warning,
+                s.overlay_position,
+            );
+            return;
         }
         if !permissions::check_microphone() {
             overlay::show_notice(
@@ -867,6 +908,7 @@ impl AppController {
                 }
             }
             tray::TrayAction::SetEngine(engine) => {
+                self.cancel_current_inner(false);
                 let s = self.update_settings(|s| s.engine = engine);
                 self.warm_asr();
                 self.refresh_tray();
@@ -1011,7 +1053,7 @@ impl AppController {
                         ctrl.warm_asr();
                         return;
                     }
-                    let provider = ctrl.build_provider(&s);
+                    let provider = GeminiLiveProvider::from_settings(&s);
                     let pos = s.overlay_position;
                     let ctrl_test = Arc::clone(&ctrl);
                     ctrl.rt.spawn(async move {
@@ -1059,15 +1101,7 @@ impl AppController {
                 let _ = Command::new("open").arg(dir).spawn();
             }
             tray::TrayAction::Quit => {
-                self.cancel_current_inner(false);
-                crate::asr::gemini_live::clear_standby();
-                CohereHelperManager::global().shutdown();
-                KapitsaManager::global().shutdown();
-                DispatchQueue::main().exec_async(|| {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        NSApplication::sharedApplication(mtm).terminate(None);
-                    }
-                });
+                self.shutdown_and_terminate();
             }
         }
     }
@@ -1108,7 +1142,8 @@ fn short_error_label(err: &str) -> String {
         "Invalid Gemini API Key".into()
     } else if lower.contains("macos 26") {
         "Cohere Metal requires macOS 26+".into()
-    } else if lower.contains("cohere") && lower.contains("not found") {
+    } else if lower.contains("cohere") && (lower.contains("not found") || lower.contains("missing"))
+    {
         "Cohere model or helper missing".into()
     } else if lower.contains("kapitsa") && lower.contains("not found") {
         "Kapitsa binary not found".into()

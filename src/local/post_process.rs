@@ -74,7 +74,7 @@ fn remember_reasoning_rejection(key: String) {
     }
 }
 
-fn is_loopback(url: &str) -> bool {
+pub(crate) fn is_loopback(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };

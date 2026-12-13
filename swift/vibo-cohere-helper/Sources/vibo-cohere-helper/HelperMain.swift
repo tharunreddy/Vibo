@@ -145,9 +145,10 @@ private func logStderr(_ message: String) {
     }
 }
 
+private let responseEncoder = JSONEncoder()
+
 private func writeResponse(_ response: Response) {
-    let encoder = JSONEncoder()
-    guard var data = try? encoder.encode(response) else { return }
+    guard var data = try? responseEncoder.encode(response) else { return }
     data.append(0x0A)
     data.withUnsafeBytes { raw in
         guard let base = raw.baseAddress else { return }
@@ -197,7 +198,7 @@ struct HelperMain {
         var transcriber: CohereTranscriber?
         var loadedFolderPath: String?
 
-        while let lineData = reader.readLineData() {
+        readLoop: while let lineData = reader.readLineData() {
             if lineData.isEmpty { continue }
 
             let req: Request
@@ -265,14 +266,19 @@ struct HelperMain {
 
             case "transcribe":
                 let sampleCount = req.samples ?? 0
-                if sampleCount < 0 {
+                let maxSamples = 16_000 * 3_600
+                if sampleCount < 0 || sampleCount > maxSamples {
                     writeResponse(.fail("Invalid sample count: \(sampleCount)"))
                     continue
                 }
-                let byteCount = sampleCount * MemoryLayout<Float>.size
+                let (byteCount, overflow) = sampleCount.multipliedReportingOverflow(by: MemoryLayout<Float>.size)
+                if overflow {
+                    writeResponse(.fail("Sample count overflow: \(sampleCount)"))
+                    continue
+                }
                 guard let pcmData = reader.readExact(byteCount) else {
                     logStderr("EOF while reading \(byteCount) PCM bytes; exiting")
-                    break
+                    break readLoop
                 }
                 if sampleCount == 0 {
                     writeResponse(.ok(alreadyLoaded: transcriber != nil, text: "", asrMs: 0.0))

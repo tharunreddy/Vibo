@@ -151,7 +151,12 @@ codesign --force --deep --sign - --entitlements "$ROOT_DIR/macos/Entitlements.pl
 
 echo "==> Stopping any running ${APP_NAME}..."
 pkill -x "${APP_NAME}" 2>/dev/null || true
-sleep 0.3
+for _ in $(seq 1 50); do
+    if ! pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+done
 
 if [[ -d "$INSTALL_PATH" ]]; then
     rm -rf "$INSTALL_PATH"

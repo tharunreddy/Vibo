@@ -4,6 +4,7 @@
 //! instance (for example started by Handy or manually) with a matching model is reused
 //! without loading a duplicate 20+ GB model in Apple Silicon unified memory.
 
+use crate::local::post_process::is_loopback;
 use crate::local::sidecar::Sidecar;
 use crate::settings::{self, DEFAULT_KAPITSA_MODEL};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,25 @@ use std::time::Duration;
 static GLOBAL_KAPITSA_MANAGER: OnceLock<Arc<KapitsaManager>> = OnceLock::new();
 
 const FALLBACK_MODELS: &[&str] = &[DEFAULT_KAPITSA_MODEL, "qwen3.8-27b"];
+const HEALTH_POLL_TIMEOUT: Duration = Duration::from_millis(600);
+
+fn health_client(base_url: &str) -> Option<&'static reqwest::Client> {
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    static PROXIED: OnceLock<reqwest::Client> = OnceLock::new();
+
+    let direct = is_loopback(base_url);
+    let slot = if direct { &DIRECT } else { &PROXIED };
+    if let Some(client) = slot.get() {
+        return Some(client);
+    }
+
+    let mut builder = reqwest::Client::builder().timeout(HEALTH_POLL_TIMEOUT);
+    if direct {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
+    Some(slot.get_or_init(|| client))
+}
 
 #[derive(Default)]
 struct ServerState {
@@ -47,17 +67,33 @@ impl KapitsaManager {
         settings::logs_dir().join("kapitsa-server.log")
     }
 
-    /// Reaps any Kapitsa server left orphaned by a prior crashed Vibo process.
-    pub fn reap_orphan(&self, port: u16) {
+    /// Reaps any Kapitsa server left orphaned by a prior crashed or killed Vibo process.
+    /// Safe to invoke at startup regardless of whether Vibo is currently in Cloud or Local Mode.
+    pub fn reap_orphan_blocking(&self, port: Option<u16>) {
         if cfg!(test) {
             return;
         }
         self.orphan_reaped.get_or_init(|| {
-            crate::local::sidecar::reap_orphan("Kapitsa", &Self::pid_file_path(), port);
+            crate::local::sidecar::reap_orphan("Kapitsa", "kapitsa", &Self::pid_file_path(), port);
         });
     }
 
-    /// Locates the `kapitsa` CLI binary on macOS.
+    /// Non-blocking wrapper around [`Self::reap_orphan_blocking`] for async callers.
+    async fn reap_orphan_async(&self, port: Option<u16>) {
+        if cfg!(test) || self.orphan_reaped.get().is_some() {
+            return;
+        }
+        let flag = Arc::clone(&self.orphan_reaped);
+        let pid_file = Self::pid_file_path();
+        let _ = tokio::task::spawn_blocking(move || {
+            flag.get_or_init(|| {
+                crate::local::sidecar::reap_orphan("Kapitsa", "kapitsa", &pid_file, port);
+            });
+        })
+        .await;
+    }
+
+    /// Locates the `kapitsa` CLI binary on macOS without spawning a subprocess.
     pub fn find_kapitsa_binary() -> Option<PathBuf> {
         let candidates = ["/opt/homebrew/bin/kapitsa", "/usr/local/bin/kapitsa"];
         for path in candidates {
@@ -67,14 +103,11 @@ impl KapitsaManager {
             }
         }
 
-        if let Ok(output) = Command::new("which").arg("kapitsa").output()
-            && output.status.success()
-        {
-            let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !s.is_empty() {
-                let p = PathBuf::from(s);
-                if p.is_file() {
-                    return Some(p);
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let candidate = dir.join("kapitsa");
+                if candidate.is_file() {
+                    return Some(candidate);
                 }
             }
         }
@@ -111,6 +144,11 @@ impl KapitsaManager {
             return Vec::new();
         };
 
+        let has_status_flags = data.iter().any(|entry| {
+            entry.get("active").and_then(|v| v.as_bool()).is_some()
+                || entry.get("downloaded").and_then(|v| v.as_bool()).is_some()
+        });
+
         let mut active = Vec::new();
         let mut downloaded = Vec::new();
         for entry in data {
@@ -121,6 +159,10 @@ impl KapitsaManager {
             else {
                 continue;
             };
+            if !has_status_flags {
+                downloaded.push(id.to_string());
+                continue;
+            }
             let is_active = entry.get("active").and_then(|v| v.as_bool()) == Some(true);
             let is_downloaded = entry.get("downloaded").and_then(|v| v.as_bool()) == Some(true);
             if is_active {
@@ -173,56 +215,60 @@ impl KapitsaManager {
         models
     }
 
-    async fn fetch_models_json(port: u16) -> Option<serde_json::Value> {
-        let url = format!("http://127.0.0.1:{port}/v1/models");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(600))
-            .no_proxy()
-            .build()
-            .ok()?;
-
+    /// Queries `{base_url}/models` using a shared pooled HTTP client.
+    /// Returns `None` if the server is unreachable or returns non-2xx, or `Some(parsed_json)`
+    /// when HTTP 2xx is received (with `None` inside if the body wasn't valid JSON).
+    async fn fetch_models_status(base_url: &str) -> Option<Option<serde_json::Value>> {
+        let base = base_url.trim_end_matches('/');
+        let url = format!("{base}/models");
+        let client = health_client(base)?;
         let resp = client.get(&url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        resp.json::<serde_json::Value>().await.ok()
+        Some(resp.json::<serde_json::Value>().await.ok())
+    }
+
+    fn loopback_base_url(port: u16) -> String {
+        format!("http://127.0.0.1:{port}/v1")
     }
 
     /// Queries `/v1/models` on the local Kapitsa server. Returns `Some(active_models)` if healthy.
     pub async fn fetch_running_models(port: u16) -> Option<Vec<String>> {
-        let url = format!("http://127.0.0.1:{port}/v1/models");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(600))
-            .no_proxy()
-            .build()
-            .ok()?;
-
-        let resp = client.get(&url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-
-        let models = match resp.json::<serde_json::Value>().await {
-            Ok(parsed) => Self::parse_running_models(&parsed),
-            Err(_) => Vec::new(),
-        };
-        Some(models)
+        let base = Self::loopback_base_url(port);
+        let parsed = Self::fetch_models_status(&base).await?;
+        Some(
+            parsed
+                .as_ref()
+                .map(Self::parse_running_models)
+                .unwrap_or_default(),
+        )
     }
 
     pub async fn is_healthy(port: u16) -> bool {
         Self::fetch_running_models(port).await.is_some()
     }
 
-    /// Discovers locally available Kapitsa models (from running server, `kapitsa list`, or defaults),
-    /// ensuring `configured_model` is always present in the returned list.
-    pub async fn list_available_models(port: u16, configured_model: &str) -> Vec<String> {
-        let mut models = if let Some(json) = Self::fetch_models_json(port).await {
+    /// Verifies that an OpenAI-compatible base URL responds to `GET {base_url}/models`.
+    pub async fn is_endpoint_healthy(base_url: &str) -> bool {
+        Self::fetch_models_status(base_url).await.is_some()
+    }
+
+    /// Discovers available models from `{base_url}/models` (or `kapitsa list` when managing a
+    /// local Kapitsa server), ensuring `configured_model` is always present in the list.
+    pub async fn list_available_models(
+        base_url: &str,
+        managed_local: bool,
+        configured_model: &str,
+    ) -> Vec<String> {
+        let mut models = if let Some(Some(json)) = Self::fetch_models_status(base_url).await {
             Self::parse_downloaded_models(&json)
         } else {
             Vec::new()
         };
 
         if models.is_empty()
+            && managed_local
             && let Some(bin) = Self::find_kapitsa_binary()
             && let Ok(Ok(output)) =
                 tokio::task::spawn_blocking(move || Command::new(bin).arg("list").output()).await
@@ -231,7 +277,7 @@ impl KapitsaManager {
             models = Self::parse_kapitsa_list_output(&String::from_utf8_lossy(&output.stdout));
         }
 
-        if models.is_empty() {
+        if models.is_empty() && managed_local {
             models = FALLBACK_MODELS.iter().map(|s| (*s).to_string()).collect();
         }
 
@@ -243,17 +289,28 @@ impl KapitsaManager {
         models
     }
 
-    /// Compares a running model ID against a requested model ID (allowing `<model>:<variant>`
-    /// to match the base API model name).
+    /// Compares a running model ID against a requested model ID.
+    /// Allows `<model>` (no explicit variant) to match `<model>:<variant>`, while keeping
+    /// distinct explicit variants (e.g. `:4bit` vs `:8bit`) unequal.
     pub fn model_matches(running_model: &str, requested_model: &str) -> bool {
         let running = running_model.trim();
         let requested = requested_model.trim();
         if running.eq_ignore_ascii_case(requested) {
             return true;
         }
-        let running_base = running.split(':').next().unwrap_or(running);
-        let requested_base = requested.split(':').next().unwrap_or(requested);
-        running_base.eq_ignore_ascii_case(requested_base)
+        let (running_base, running_var) = running
+            .split_once(':')
+            .map_or((running, None), |(b, v)| (b, Some(v)));
+        let (requested_base, requested_var) = requested
+            .split_once(':')
+            .map_or((requested, None), |(b, v)| (b, Some(v)));
+        if !running_base.eq_ignore_ascii_case(requested_base) {
+            return false;
+        }
+        match (running_var, requested_var) {
+            (Some(rv), Some(qv)) => rv.eq_ignore_ascii_case(qv),
+            _ => true,
+        }
     }
 
     fn resolve_model(model: &str) -> String {
@@ -280,12 +337,38 @@ impl KapitsaManager {
         ]
     }
 
+    /// Checks whether the owned sidecar at `expected_gen` is still alive.
+    /// Returns `None` if `expected_gen` was superseded/shut down, `Some(true)` if still running,
+    /// and `Some(false)` if the child process exited prematurely.
+    fn check_owned_sidecar_alive(state: &Mutex<ServerState>, expected_gen: u64) -> Option<bool> {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation != expected_gen {
+            return None;
+        }
+        let alive = guard
+            .sidecar
+            .as_mut()
+            .map(Sidecar::is_alive)
+            .unwrap_or(false);
+        if !alive {
+            guard.sidecar = None;
+            guard.model = None;
+            guard.port = None;
+        }
+        Some(alive)
+    }
+
+    fn current_owned_generation(&self, port: u16) -> Option<u64> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.sidecar.is_some() && guard.port == Some(port)).then_some(guard.generation)
+    }
+
     /// Ensures Kapitsa is running with `model` on `port`.
     /// Reuses an externally running Kapitsa if its active model matches; otherwise spawns
     /// a Vibo-owned sidecar.
     pub async fn ensure_running(&self, port: u16, model: &str) -> Result<(), String> {
         let target_model = Self::resolve_model(model);
-        self.reap_orphan(port);
+        self.reap_orphan_async(Some(port)).await;
 
         let _guard = self.spawn_lock.lock().await;
 
@@ -302,7 +385,7 @@ impl KapitsaManager {
                     && state
                         .model
                         .as_deref()
-                        .is_some_and(|m| m.eq_ignore_ascii_case(&target_model))
+                        .is_some_and(|m| Self::model_matches(m, &target_model))
                 {
                     tracing::debug!(
                         port,
@@ -375,15 +458,16 @@ impl KapitsaManager {
             state.generation
         };
 
-        let mut command = Command::new(&kapitsa_bin);
-        command.args(Self::serve_args(port, &target_model));
-
-        let sidecar = Sidecar::spawn(
-            "Kapitsa",
-            &mut command,
-            &Self::log_file_path(),
-            Some(Self::pid_file_path()),
-        )?;
+        let args = Self::serve_args(port, &target_model);
+        let log_path = Self::log_file_path();
+        let pid_path = Self::pid_file_path();
+        let sidecar = tokio::task::spawn_blocking(move || {
+            let mut command = Command::new(&kapitsa_bin);
+            command.args(&args);
+            Sidecar::spawn("Kapitsa", &mut command, &log_path, Some(pid_path))
+        })
+        .await
+        .map_err(|e| format!("Failed to join Kapitsa spawn task: {e}"))??;
 
         let superseded = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -399,7 +483,7 @@ impl KapitsaManager {
 
         if let Some(mut sidecar) = superseded {
             let _ = tokio::task::spawn_blocking(move || sidecar.shutdown()).await;
-            return Ok(());
+            return Err("Kapitsa startup was superseded by shutdown".to_string());
         }
 
         let state_clone = Arc::clone(&self.state);
@@ -409,12 +493,17 @@ impl KapitsaManager {
             let timeout = Duration::from_secs(60);
             while start.elapsed() < timeout {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let still_current = state_clone
-                    .lock()
-                    .map(|s| s.generation == spawn_gen)
-                    .unwrap_or(false);
-                if !still_current {
-                    return;
+                match Self::check_owned_sidecar_alive(&state_clone, spawn_gen) {
+                    None => return,
+                    Some(false) => {
+                        tracing::warn!(
+                            port,
+                            model = %model_for_log,
+                            "Kapitsa sidecar exited unexpectedly before becoming ready"
+                        );
+                        return;
+                    }
+                    Some(true) => {}
                 }
                 if Self::is_healthy(port).await {
                     tracing::info!(
@@ -449,9 +538,24 @@ impl KapitsaManager {
             return Ok(());
         }
 
+        let owned_gen = self.current_owned_generation(port);
         let start = std::time::Instant::now();
         while start.elapsed() < max_wait {
             tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Some(expected_gen) = owned_gen {
+                match Self::check_owned_sidecar_alive(&self.state, expected_gen) {
+                    Some(false) => {
+                        return Err(
+                            "Kapitsa server exited unexpectedly during startup (check kapitsa-server.log)"
+                                .to_string(),
+                        );
+                    }
+                    None => {
+                        return Err("Kapitsa server was stopped during startup".to_string());
+                    }
+                    Some(true) => {}
+                }
+            }
             if Self::is_healthy(port).await {
                 return Ok(());
             }
@@ -521,6 +625,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_standard_openai_models_without_kapitsa_flags() {
+        let payload = serde_json::json!({
+            "object": "list",
+            "data": [
+                {"id": "llama-3.3-70b"},
+                {"id": "qwen3-32b"}
+            ]
+        });
+        assert_eq!(
+            KapitsaManager::parse_downloaded_models(&payload),
+            vec!["llama-3.3-70b", "qwen3-32b"]
+        );
+    }
+
+    #[test]
     fn parses_kapitsa_list_output_and_skips_incomplete() {
         let sample = "\
 Models in ~/.cache/kapitsa/models:
@@ -549,6 +668,10 @@ Also available: qwen3.5-4b:4bit
         assert!(KapitsaManager::model_matches(
             "qwen3.8-27b:4bit",
             "qwen3.8-27b"
+        ));
+        assert!(!KapitsaManager::model_matches(
+            "qwen3.8-27b:4bit",
+            "qwen3.8-27b:8bit"
         ));
         assert!(!KapitsaManager::model_matches(
             "qwen3.8-27b",
