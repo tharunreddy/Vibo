@@ -1,0 +1,396 @@
+//! Pooled OpenAI-compatible HTTP client for local Kapitsa transcript post-processing.
+//!
+//! Keeps loopback TCP connections warm across dictations, requests non-thinking output
+//! (`reasoning_effort: "none"`) with automatic 400/422 retry + rejection caching, and
+//! strips any stray `<think>...</think>` or invisible Unicode characters from responses.
+
+use crate::settings;
+use crate::telemetry;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct PostProcessResult {
+    pub text: String,
+    pub duration_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatMessage {
+    role: &'static str,
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatCompletionRequest {
+    model: String,
+    messages: Vec<ChatMessage>,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatMessageResponse,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessageResponse {
+    content: Option<String>,
+}
+
+fn reasoning_rejections() -> &'static Mutex<HashSet<String>> {
+    static REJECTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    REJECTED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn endpoint_key(base_url: &str, model: &str) -> String {
+    format!("{}|{}", base_url.trim_end_matches('/'), model.trim())
+}
+
+fn is_reasoning_rejected(key: &str) -> bool {
+    reasoning_rejections()
+        .lock()
+        .map(|set| set.contains(key))
+        .unwrap_or(false)
+}
+
+fn remember_reasoning_rejection(key: String) {
+    if let Ok(mut set) = reasoning_rejections().lock() {
+        set.insert(key);
+    }
+}
+
+fn is_loopback(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn shared_client(base_url: &str) -> Result<&'static reqwest::Client, String> {
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    static PROXIED: OnceLock<reqwest::Client> = OnceLock::new();
+
+    let direct = is_loopback(base_url);
+    let slot = if direct { &DIRECT } else { &PROXIED };
+    if let Some(client) = slot.get() {
+        return Ok(client);
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10));
+    if direct {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("Failed to build Kapitsa HTTP client: {e}"))?;
+    Ok(slot.get_or_init(|| client))
+}
+
+fn default_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(
+        USER_AGENT,
+        HeaderValue::from_static(concat!("Vibo/", env!("CARGO_PKG_VERSION"))),
+    );
+    headers
+}
+
+/// Strips invisible zero-width and BOM characters that some LLMs emit.
+pub fn strip_invisible_chars(s: &str) -> String {
+    s.replace(['\u{200B}', '\u{200C}', '\u{200D}', '\u{FEFF}'], "")
+}
+
+/// Strips a leading `<think>...</think>` block if an endpoint leaves reasoning in `content`.
+pub fn strip_think_block(s: &str) -> &str {
+    if let Some(rest) = s.trim_start().strip_prefix("<think>")
+        && let Some(end) = rest.find("</think>")
+    {
+        return rest[end + "</think>".len()..].trim_start();
+    }
+    s
+}
+
+/// Sends `raw_transcript` wrapped in `<transcript>...</transcript>` to Kapitsa using
+/// `system_prompt` verbatim, returning the cleaned text and wall-clock latency in ms.
+pub async fn post_process(
+    base_url: &str,
+    model: &str,
+    system_prompt: &str,
+    raw_transcript: &str,
+) -> Result<PostProcessResult, String> {
+    let trimmed_input = raw_transcript.trim();
+    if trimmed_input.is_empty() {
+        return Ok(PostProcessResult {
+            text: String::new(),
+            duration_ms: 0.0,
+        });
+    }
+
+    let started_at = Instant::now();
+    let result = tokio::time::timeout(
+        POST_PROCESS_TIMEOUT,
+        send_request(base_url, model, system_prompt, trimmed_input),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Kapitsa post-processing timed out after {}s",
+            POST_PROCESS_TIMEOUT.as_secs()
+        )
+    })??;
+
+    let cleaned = strip_invisible_chars(strip_think_block(&result))
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return Err("Kapitsa post-processing returned an empty response".to_string());
+    }
+
+    Ok(PostProcessResult {
+        text: cleaned,
+        duration_ms: telemetry::ms(started_at.elapsed()),
+    })
+}
+
+async fn send_request(
+    base_url: &str,
+    model: &str,
+    system_prompt: &str,
+    raw_transcript: &str,
+) -> Result<String, String> {
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/chat/completions");
+    let client = shared_client(base)?;
+    let headers = default_headers();
+
+    let key = endpoint_key(base, model);
+    let mut request_body = ChatCompletionRequest {
+        model: model.trim().to_string(),
+        messages: vec![
+            ChatMessage {
+                role: "system",
+                content: system_prompt.trim().to_string(),
+            },
+            ChatMessage {
+                role: "user",
+                content: settings::format_post_process_user_message(raw_transcript),
+            },
+        ],
+        stream: false,
+        reasoning_effort: (!is_reasoning_rejected(&key)).then(|| "none".to_string()),
+    };
+
+    let mut response = client
+        .post(&url)
+        .headers(headers.clone())
+        .json(&request_body)
+        .send()
+        .await
+        .map_err(|e| format!("Kapitsa HTTP request failed: {e}"))?;
+    let mut status = response.status();
+
+    if !status.is_success()
+        && matches!(status.as_u16(), 400 | 422)
+        && request_body.reasoning_effort.is_some()
+    {
+        let err_body = response.text().await.unwrap_or_default();
+        tracing::info!(
+            status = %status,
+            error = %err_body,
+            "Kapitsa rejected reasoning_effort; retrying without it"
+        );
+        request_body.reasoning_effort = None;
+        response = client
+            .post(&url)
+            .headers(headers)
+            .json(&request_body)
+            .send()
+            .await
+            .map_err(|e| format!("Kapitsa HTTP retry failed: {e}"))?;
+        status = response.status();
+        if status.is_success() {
+            remember_reasoning_rejection(key);
+        }
+    }
+
+    if !status.is_success() {
+        let error_text = response.text().await.unwrap_or_default();
+        return Err(format!("Kapitsa request failed ({status}): {error_text}"));
+    }
+
+    let completion: ChatCompletionResponse = response
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Kapitsa response JSON: {e}"))?;
+
+    let Some(choice) = completion.choices.into_iter().next() else {
+        return Err("Kapitsa response contained no choices".to_string());
+    };
+
+    if choice.finish_reason.as_deref() == Some("length") {
+        return Err("Kapitsa response was truncated at output token limit".to_string());
+    }
+
+    choice
+        .message
+        .content
+        .ok_or_else(|| "Kapitsa response choice contained no content".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_mock_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, tokio::sync::mpsc::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16_384];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(req).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        (format!("http://{addr}/v1"), rx)
+    }
+
+    #[test]
+    fn strips_think_blocks_and_invisible_chars() {
+        assert_eq!(
+            strip_think_block("<think>pondering...</think>Cleaned text."),
+            "Cleaned text."
+        );
+        assert_eq!(
+            strip_think_block("  \n<think>multi\nline</think>\n  Cleaned text."),
+            "Cleaned text."
+        );
+        assert_eq!(strip_think_block("Cleaned text."), "Cleaned text.");
+        assert_eq!(
+            strip_invisible_chars("Hello\u{200B} \u{FEFF}world\u{200D}!"),
+            "Hello world!"
+        );
+    }
+
+    #[tokio::test]
+    async fn sends_verbatim_system_prompt_and_wrapped_transcript() {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {"content": "<think>ignored</think>Hello\u{200B}, world!"},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let (base_url, mut rx) = spawn_mock_server(vec![("200 OK", body)]).await;
+
+        let res = post_process(
+            &base_url,
+            "qwen3.6-35b-a3b",
+            "System prompt verbatim",
+            "um hello world",
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.text, "Hello, world!");
+
+        let raw_req = rx.recv().await.unwrap();
+        let json_body = raw_req.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(parsed["model"], "qwen3.6-35b-a3b");
+        assert_eq!(parsed["reasoning_effort"], "none");
+        assert_eq!(parsed["messages"][0]["role"], "system");
+        assert_eq!(parsed["messages"][0]["content"], "System prompt verbatim");
+        assert_eq!(parsed["messages"][1]["role"], "user");
+        assert_eq!(
+            parsed["messages"][1]["content"],
+            "<transcript>\num hello world\n</transcript>"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_without_reasoning_effort_on_400() {
+        let ok_body = serde_json::json!({
+            "choices": [{
+                "message": {"content": "Polished sentence."},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let (base_url, mut rx) = spawn_mock_server(vec![
+            (
+                "400 Bad Request",
+                r#"{"error":"unknown field reasoning_effort"}"#.to_string(),
+            ),
+            ("200 OK", ok_body),
+        ])
+        .await;
+
+        let res = post_process(&base_url, "test-retry-model", "sys", "raw text")
+            .await
+            .unwrap();
+        assert_eq!(res.text, "Polished sentence.");
+
+        let req1 = rx.recv().await.unwrap();
+        let req2 = rx.recv().await.unwrap();
+        assert!(req1.contains("reasoning_effort"));
+        assert!(!req2.contains("reasoning_effort"));
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_length_response() {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {"content": "Cut off"},
+                "finish_reason": "length"
+            }]
+        })
+        .to_string();
+        let (base_url, _rx) = spawn_mock_server(vec![("200 OK", body)]).await;
+
+        let err = post_process(&base_url, "qwen3.6-35b-a3b", "sys", "raw")
+            .await
+            .unwrap_err();
+        assert!(err.contains("truncated"));
+    }
+}

@@ -72,6 +72,7 @@ pub enum TranscriptionMode {
 }
 
 impl TranscriptionMode {
+    #[allow(dead_code)]
     pub fn from_smart_enabled(enabled: bool) -> Self {
         if enabled { Self::Smart } else { Self::Verbatim }
     }
@@ -123,7 +124,7 @@ impl GeminiLiveProvider {
             endpoint: settings.effective_live_endpoint().to_string(),
             api_key: settings.effective_api_key(),
             config: GeminiSessionConfig {
-                mode: TranscriptionMode::from_smart_enabled(settings.smart_mode),
+                mode: TranscriptionMode::Smart,
                 language_codes,
                 custom_vocabulary,
             },

@@ -2,6 +2,21 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.0.0] - 2026-12-13
+
+### Added
+
+- **Local Mode (Cohere Transcribe 2.0 Nano on Metal + Kapitsa Post-Processing)** — Added a full offline Apple Silicon dictation mode selectable from the menu bar (**Engine → Local — Cohere Metal + Kapitsa**):
+  - **Metal GPU ASR (`vibo-cohere-helper`)** — Bundles a resident Swift helper built on [`BradleyFarquharson/cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) running **Cohere Transcribe 2.0 Nano** directly on Metal kernels (~16 ms median inference once warm) over raw 16 kHz `f32` PCM stdin/stdout IPC with GPU clock keep-warm while recording.
+  - **Managed Kapitsa Post-Processing** — Automatically connects to or starts the local **Kapitsa** OpenAI-compatible server (`http://127.0.0.1:13122/v1`, defaulting to `qwen3.6-35b-a3b`), reusing an already-running Kapitsa instance (such as Handy's) without duplicating GPU memory, with connection pooling, `reasoning_effort: "none"` fallback, `<think>` stripping, and raw-transcript fallback on failure.
+  - **Post-Processing Prompt Editor & Kapitsa Model Selector** — Added a native **Post-Processing Prompt…** dialog (defaulting to Handy's *"Handy Optimized 200T"* system prompt, with **Reset to Default** and fixed `<transcript>…</transcript>` user framing) and a **Kapitsa Model** submenu populated from local Kapitsa models.
+  - **One-Time Model Export Script** — Added `scripts/setup-cohere-metal-model.sh` to export `CohereLabs/cohere-transcribe-2.0-nano` to `~/.cache/cohere-metal/nano`.
+  - **Local Latency Telemetry** — Records `asr_ms`, `post_process_ms`, and `post_process_model` in `transcriptions.jsonl` and displays `Last: XXX ms (ASR XX ms · LLM XXX ms)` in the menu bar.
+
+### Changed
+
+- **Smart Mode Always On (Breaking)** — Smart Mode is now permanently enabled in both Cloud Mode (Gemini `SMART`) and Local Mode (Cohere Clean → Kapitsa post-processing). Removed the Smart Mode toggle from the menu bar and `Settings` (existing `settings.json` files remain compatible).
+
 ## [0.2.1] - 2026-12-12
 
 ### Reliability & Bug Fixes

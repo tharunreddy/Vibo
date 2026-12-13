@@ -19,6 +19,10 @@ rustc-ice-*.txt
 # macOS Finder metadata
 .DS_Store
 
+# SwiftPM build outputs
+.build/
+.swiftpm/
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

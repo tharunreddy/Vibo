@@ -172,6 +172,8 @@ pub fn format_count(n: u64) -> String {
 pub struct LastLatencySummary {
     pub stop_to_paste_ms: f64,
     pub eos_to_final_ms: Option<f64>,
+    pub asr_ms: Option<f64>,
+    pub post_process_ms: Option<f64>,
     pub standby_hit: bool,
     pub outcome: DictationOutcome,
 }
@@ -180,14 +182,26 @@ impl LastLatencySummary {
     pub fn menu_label(&self) -> String {
         match self.outcome {
             DictationOutcome::Success => {
-                let standby = if self.standby_hit { "warm" } else { "cold" };
-                if let Some(server_ms) = self.eos_to_final_ms {
+                if let (Some(asr_ms), Some(llm_ms)) = (self.asr_ms, self.post_process_ms) {
                     format!(
-                        "Last: {:.0} ms (server {:.0} ms, {standby})",
-                        self.stop_to_paste_ms, server_ms
+                        "Last: {:.0} ms (ASR {:.0} ms · LLM {:.0} ms)",
+                        self.stop_to_paste_ms, asr_ms, llm_ms
+                    )
+                } else if let Some(asr_ms) = self.asr_ms {
+                    format!(
+                        "Last: {:.0} ms (ASR {:.0} ms, raw fallback)",
+                        self.stop_to_paste_ms, asr_ms
                     )
                 } else {
-                    format!("Last: {:.0} ms ({standby})", self.stop_to_paste_ms)
+                    let standby = if self.standby_hit { "warm" } else { "cold" };
+                    if let Some(server_ms) = self.eos_to_final_ms {
+                        format!(
+                            "Last: {:.0} ms (server {:.0} ms, {standby})",
+                            self.stop_to_paste_ms, server_ms
+                        )
+                    } else {
+                        format!("Last: {:.0} ms ({standby})", self.stop_to_paste_ms)
+                    }
                 }
             }
             DictationOutcome::Empty => "Last: empty".to_string(),
@@ -257,6 +271,12 @@ pub struct DictationRecord {
     pub first_partial_ms: Option<f64>,
     pub stop_to_eos_ms: Option<f64>,
     pub eos_to_final_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asr_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_process_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_process_model: Option<String>,
     pub stop_to_final_ms: Option<f64>,
     pub paste_ms: Option<f64>,
     pub stop_to_paste_ms: Option<f64>,
@@ -288,6 +308,9 @@ impl DictationRecord {
             first_partial_ms: None,
             stop_to_eos_ms: None,
             eos_to_final_ms: None,
+            asr_ms: None,
+            post_process_ms: None,
+            post_process_model: None,
             stop_to_final_ms: None,
             paste_ms: None,
             stop_to_paste_ms: None,
@@ -304,6 +327,9 @@ impl DictationRecord {
         self.first_partial_ms = timings.first_partial_ms;
         self.stop_to_eos_ms = timings.stop_to_eos_ms;
         self.eos_to_final_ms = timings.eos_to_final_ms;
+        self.asr_ms = timings.asr_ms;
+        self.post_process_ms = timings.post_process_ms;
+        self.post_process_model = timings.post_process_model.clone();
         if let (Some(a), Some(b)) = (timings.stop_to_eos_ms, timings.eos_to_final_ms) {
             self.stop_to_final_ms = Some(((a + b) * 10.0).round() / 10.0);
         }
@@ -331,6 +357,9 @@ impl DictationRecord {
             first_partial_ms = ?self.first_partial_ms,
             stop_to_eos_ms = ?self.stop_to_eos_ms,
             eos_to_final_ms = ?self.eos_to_final_ms,
+            asr_ms = ?self.asr_ms,
+            post_process_ms = ?self.post_process_ms,
+            post_process_model = ?self.post_process_model,
             stop_to_final_ms = ?self.stop_to_final_ms,
             paste_ms = ?self.paste_ms,
             stop_to_paste_ms = ?self.stop_to_paste_ms,
@@ -346,6 +375,8 @@ impl DictationRecord {
                 .or(self.stop_to_final_ms)
                 .unwrap_or(0.0),
             eos_to_final_ms: self.eos_to_final_ms,
+            asr_ms: self.asr_ms,
+            post_process_ms: self.post_process_ms,
             standby_hit: self.standby_hit,
             outcome: self.outcome,
         };
@@ -451,6 +482,9 @@ mod tests {
             first_partial_ms: Some(290.0),
             stop_to_eos_ms: Some(12.0),
             eos_to_final_ms: Some(210.5),
+            asr_ms: None,
+            post_process_ms: None,
+            post_process_model: None,
         });
         rec.paste_ms = Some(28.0);
         rec.stop_to_paste_ms = Some(250.5);
@@ -530,6 +564,42 @@ mod tests {
         // Missing file safely returns zeros.
         let missing = load_word_stats_from_jsonl(&dir.path().join("missing.jsonl"), today, &tz);
         assert_eq!(missing, WordStats::default());
+    }
+
+    #[test]
+    fn formats_local_and_cloud_latency_menu_labels() {
+        let local = LastLatencySummary {
+            stop_to_paste_ms: 215.4,
+            eos_to_final_ms: Some(208.0),
+            asr_ms: Some(18.2),
+            post_process_ms: Some(189.8),
+            standby_hit: true,
+            outcome: DictationOutcome::Success,
+        };
+        assert_eq!(local.menu_label(), "Last: 215 ms (ASR 18 ms · LLM 190 ms)");
+
+        let local_fallback = LastLatencySummary {
+            stop_to_paste_ms: 24.0,
+            eos_to_final_ms: Some(18.0),
+            asr_ms: Some(18.0),
+            post_process_ms: None,
+            standby_hit: true,
+            outcome: DictationOutcome::Success,
+        };
+        assert_eq!(
+            local_fallback.menu_label(),
+            "Last: 24 ms (ASR 18 ms, raw fallback)"
+        );
+
+        let cloud = LastLatencySummary {
+            stop_to_paste_ms: 299.0,
+            eos_to_final_ms: Some(294.0),
+            asr_ms: None,
+            post_process_ms: None,
+            standby_hit: true,
+            outcome: DictationOutcome::Success,
+        };
+        assert_eq!(cloud.menu_label(), "Last: 299 ms (server 294 ms, warm)");
     }
 
     #[test]

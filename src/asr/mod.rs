@@ -1,9 +1,10 @@
-//! Pluggable cloud ASR provider boundary.
+//! Pluggable ASR provider boundary.
 //!
-//! v1 ships with [`gemini_live::GeminiLiveProvider`] (`gemini-transcribe-live-1`,
-//! Smart Mode). Any future streaming or batch cloud ASR (including unary
-//! `gemini-transcribe-1`) only needs to implement [`AsrProvider`] and [`AsrSession`].
+//! Ships with:
+//! - [`gemini_live::GeminiLiveProvider`] (`gemini-transcribe-live-1`, Cloud Smart Mode)
+//! - [`cohere_metal::CohereMetalProvider`] (Cohere Transcribe 2.0 Nano via Metal + Kapitsa post-processing)
 
+pub mod cohere_metal;
 pub mod gemini_live;
 pub mod ws_session;
 
@@ -24,8 +25,14 @@ pub struct AsrTimings {
     pub first_partial_ms: Option<f64>,
     /// Caller requested finish → final queued audio flushed and end-of-stream sent.
     pub stop_to_eos_ms: Option<f64>,
-    /// End-of-stream sent → server delivered the finalized transcript.
+    /// End-of-stream sent → server/local pipeline delivered the finalized transcript.
     pub eos_to_final_ms: Option<f64>,
+    /// Local ASR inference time (Cohere Metal), if applicable.
+    pub asr_ms: Option<f64>,
+    /// Local LLM post-processing time (Kapitsa), if applicable.
+    pub post_process_ms: Option<f64>,
+    /// Post-processing model ID used (e.g. `qwen3.6-35b-a3b`), if applicable.
+    pub post_process_model: Option<String>,
 }
 
 /// Completed transcription output paired with its measured ASR timings.

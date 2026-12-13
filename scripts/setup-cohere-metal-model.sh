@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One-time export of Cohere Transcribe 2.0 Nano for BradleyFarquharson/cohere-metal.
+# Writes weights.bin, index.json, vocab.json, and alignment.json (~871 MB) into
+# ~/.cache/cohere-metal/nano (or $COHERE_METAL_DIR if set).
+
+COHERE_METAL_REPO="https://github.com/BradleyFarquharson/cohere-metal.git"
+COHERE_METAL_REV="08e47d614444fde825a8ec1c75ed0578e4f61c36"
+OUT_DIR="${COHERE_METAL_DIR:-$HOME/.cache/cohere-metal/nano}"
+FORCE=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --force)
+            FORCE=1
+            shift
+            ;;
+        --out)
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--out DIR] [--force]"
+            echo "Exports CohereLabs/cohere-transcribe-2.0-nano to DIR (default: ~/.cache/cohere-metal/nano)."
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1"
+            exit 1
+            ;;
+    esac
+done
+
+if [[ "$FORCE" -eq 0 && -f "$OUT_DIR/weights.bin" && -f "$OUT_DIR/index.json" && -f "$OUT_DIR/vocab.json" ]]; then
+    echo "==> Cohere Metal model already exported at $OUT_DIR"
+    echo "    (Pass --force to re-export.)"
+    exit 0
+fi
+
+# Prefer Python 3.12/3.13/3.11 if available (PyTorch wheels sometimes lag bleeding-edge Python).
+PYTHON_BIN=""
+for candidate in python3.12 python3.13 python3.11 python3; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        PYTHON_BIN="$(command -v "$candidate")"
+        break
+    fi
+done
+
+if [[ -z "$PYTHON_BIN" ]]; then
+    echo "Error: python3 is required for the one-time Cohere Metal model export."
+    exit 1
+fi
+
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+echo "==> Cloning BradleyFarquharson/cohere-metal ($COHERE_METAL_REV)..."
+git clone --quiet --no-checkout "$COHERE_METAL_REPO" "$WORK_DIR/cohere-metal"
+git -C "$WORK_DIR/cohere-metal" checkout --quiet "$COHERE_METAL_REV"
+
+echo "==> Creating temporary Python venv with $PYTHON_BIN..."
+"$PYTHON_BIN" -m venv "$WORK_DIR/venv"
+"$WORK_DIR/venv/bin/pip" install --quiet --upgrade pip
+"$WORK_DIR/venv/bin/pip" install -r "$WORK_DIR/cohere-metal/tools/requirements.txt"
+
+echo "==> Exporting Cohere Transcribe 2.0 Nano to $OUT_DIR..."
+mkdir -p "$OUT_DIR"
+"$WORK_DIR/venv/bin/python" "$WORK_DIR/cohere-metal/tools/export.py" --out "$OUT_DIR"
+
+echo "==> Export complete: $OUT_DIR ($(du -sh "$OUT_DIR" | awk '{print $1}'))"

@@ -1,9 +1,11 @@
-//! Vibo — Minimal pure-Rust native macOS dictation app powered by Gemini Transcribe Live 1.
+//! Vibo — Minimal native macOS dictation app with Cloud (Gemini Transcribe Live 1)
+//! and Local (Cohere Metal + Kapitsa) modes.
 
 mod asr;
 mod audio;
 mod controller;
 mod hotkeys;
+mod local;
 mod macos;
 mod paste;
 mod secure_input;
@@ -79,8 +81,8 @@ fn main() {
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        engine = ?settings.engine,
         shortcut = %settings.shortcut,
-        smart_mode = settings.smart_mode,
         "Starting Vibo"
     );
 

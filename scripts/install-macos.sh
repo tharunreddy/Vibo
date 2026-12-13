@@ -23,6 +23,23 @@ if [[ ! -f "$BIN_PATH" ]]; then
     exit 1
 fi
 
+HELPER_PKG="$ROOT_DIR/swift/vibo-cohere-helper"
+HELPER_BIN=""
+HELPER_BUNDLE=""
+if [[ -d "$HELPER_PKG" ]] && command -v swift >/dev/null 2>&1 && [[ "$(uname -m)" == "arm64" ]]; then
+    echo "==> Building vibo-cohere-helper (Swift Metal ASR helper, release)..."
+    swift build --package-path "$HELPER_PKG" -c release
+    SWIFT_BIN_DIR="$(swift build --package-path "$HELPER_PKG" -c release --show-bin-path)"
+    if [[ -f "$SWIFT_BIN_DIR/vibo-cohere-helper" ]]; then
+        HELPER_BIN="$SWIFT_BIN_DIR/vibo-cohere-helper"
+    fi
+    if [[ -d "$SWIFT_BIN_DIR/cohere-metal_CohereMetal.bundle" ]]; then
+        HELPER_BUNDLE="$SWIFT_BIN_DIR/cohere-metal_CohereMetal.bundle"
+    fi
+else
+    echo "==> Skipping vibo-cohere-helper build (requires Apple Silicon + Swift toolchain)"
+fi
+
 echo "==> Generating macOS app icon (${APP_NAME}.icns)..."
 ICON_WORK="$(mktemp -d)"
 trap 'rm -rf "$ICON_WORK"' EXIT
@@ -119,6 +136,16 @@ cp "$ROOT_DIR/macos/Info.plist" "$STAGE_APP/Contents/Info.plist"
 cp "$ROOT_DIR/resources/"*.wav "$STAGE_APP/Contents/Resources/"
 cp "$ICON_WORK/${APP_NAME}.icns" "$STAGE_APP/Contents/Resources/${APP_NAME}.icns"
 
+if [[ -n "$HELPER_BIN" ]]; then
+    HELPER_DEST="$STAGE_APP/Contents/Helpers/cohere-metal"
+    mkdir -p "$HELPER_DEST"
+    cp "$HELPER_BIN" "$HELPER_DEST/vibo-cohere-helper"
+    chmod +x "$HELPER_DEST/vibo-cohere-helper"
+    if [[ -n "$HELPER_BUNDLE" ]]; then
+        cp -R "$HELPER_BUNDLE" "$HELPER_DEST/"
+    fi
+fi
+
 echo "==> Signing ${APP_NAME}.app with Entitlements.plist..."
 codesign --force --deep --sign - --entitlements "$ROOT_DIR/macos/Entitlements.plist" "$STAGE_APP"
 
@@ -135,5 +162,10 @@ echo "==> Resetting macOS TCC permissions for ${BUNDLE_ID}..."
 tccutil reset All "$BUNDLE_ID" 2>/dev/null || true
 
 echo "==> Installed to ${INSTALL_PATH} ($(du -sh "$INSTALL_PATH" | awk '{print $1}'))"
+COHERE_DIR="${COHERE_METAL_DIR:-$HOME/.cache/cohere-metal/nano}"
+if [[ ! -f "$COHERE_DIR/weights.bin" ]]; then
+    echo "==> Tip: For Local Mode, export the Cohere Metal model once with:"
+    echo "    ./scripts/setup-cohere-metal-model.sh"
+fi
 echo "==> Launching ${APP_NAME}..."
 open -a "$INSTALL_PATH"

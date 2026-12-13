@@ -1,27 +1,29 @@
 [package]
 name = "vibo"
-version = "0.2.1"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/tharunreddy/Vibo"
-keywords = ["macos", "dictation", "speech-to-text", "gemini", "asr"]
+keywords = ["macos", "dictation", "speech-to-text", "gemini", "cohere", "asr"]
 categories = ["multimedia::audio", "os::macos-apis"]
-description = "Vibo — Minimal pure-Rust native macOS dictation app powered by Gemini Transcribe Live 1"
+description = "Vibo — Minimal native macOS dictation app with Cloud (Gemini Transcribe Live 1) and Local (Cohere Metal + Kapitsa) modes"
 
 [[bin]]
 name = "Vibo"
 path = "src/main.rs"
 
 [dependencies]
-# Async runtime & WebSocket transport (macOS Security.framework via native-tls)
+# Async runtime & WebSocket / HTTP transport (macOS Security.framework via native-tls)
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 futures-util = "0.3"
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23"
+libc = "0.2"
 
 # State-of-the-art safe Rust lock-free audio capture & resampling
 cpal = "0.18.2"

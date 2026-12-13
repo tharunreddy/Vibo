@@ -1,15 +1,17 @@
 //! Central dictation state machine coordinating hotkeys, audio capture, pluggable ASR,
 //! reliable cursor paste, native overlay, menu bar tray, and latency telemetry.
 
+use crate::asr::cohere_metal::{self, CohereHelperManager, CohereMetalProvider};
 use crate::asr::gemini_live::GeminiLiveProvider;
 use crate::asr::{AsrProvider, AsrSession};
 use crate::audio::capture::{ActiveCapture, TARGET_SAMPLE_RATE};
 use crate::audio::sound::{self, ChimeKind};
 use crate::hotkeys::{self, HotkeyAction, HotkeyService};
+use crate::local::kapitsa::KapitsaManager;
 use crate::macos::{autostart, overlay, permissions, tray};
 use crate::paste;
 use crate::secure_input;
-use crate::settings::{self, Settings, ShortcutActivation};
+use crate::settings::{self, DictationEngine, Settings, ShortcutActivation};
 use crate::telemetry::{self, DictationOutcome, DictationRecord};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
@@ -41,6 +43,7 @@ struct State {
     toggled_on: bool,
     last_transcript: Option<String>,
     secure_input_active: bool,
+    kapitsa_models: Vec<String>,
 }
 
 pub struct AppController {
@@ -93,18 +96,60 @@ impl AppController {
     }
 
     fn build_provider(&self, settings: &Settings) -> Arc<dyn AsrProvider> {
-        Arc::new(GeminiLiveProvider::from_settings(settings))
+        match settings.engine {
+            DictationEngine::Cloud => Arc::new(GeminiLiveProvider::from_settings(settings)),
+            DictationEngine::Local => Arc::new(CohereMetalProvider::from_settings(settings)),
+        }
     }
 
-    fn warm_asr(&self) {
+    fn warm_asr(self: &Arc<Self>) {
         let s = self.settings_snapshot();
         let provider = self.build_provider(&s);
-        let has_key = !s.effective_api_key().is_empty();
+        match s.engine {
+            DictationEngine::Cloud => {
+                let has_key = !s.effective_api_key().is_empty();
+                self.rt.spawn(async move {
+                    // Reclaim local GPU/unified memory when operating in Cloud mode.
+                    let _ = tokio::task::spawn_blocking(|| {
+                        CohereHelperManager::global().shutdown();
+                        KapitsaManager::global().shutdown();
+                    })
+                    .await;
+                    if has_key {
+                        provider.warm();
+                    } else {
+                        provider.clear_warm();
+                    }
+                });
+            }
+            DictationEngine::Local => {
+                crate::asr::gemini_live::clear_standby();
+                self.rt.spawn(async move {
+                    provider.warm();
+                });
+                self.refresh_kapitsa_models_async();
+            }
+        }
+    }
+
+    fn refresh_kapitsa_models_async(self: &Arc<Self>) {
+        let s = self.settings_snapshot();
+        let port = s.effective_kapitsa_port();
+        let configured = s.effective_kapitsa_model().to_string();
+        let ctrl = Arc::clone(self);
         self.rt.spawn(async move {
-            if has_key {
-                provider.warm();
-            } else {
-                provider.clear_warm();
+            let discovered = KapitsaManager::list_available_models(port, &configured).await;
+            let changed = {
+                let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.kapitsa_models != discovered {
+                    st.kapitsa_models = discovered;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                ctrl.refresh_tray();
             }
         });
     }
@@ -201,7 +246,7 @@ impl AppController {
     pub fn refresh_tray(&self) {
         let s = self.settings_snapshot();
         let perms = permissions::snapshot();
-        let (icon_state, has_last, sec_active) = {
+        let (icon_state, has_last, sec_active, mut kapitsa_models) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let icon_state = if st.recording.is_some() {
                 tray::TrayIconState::Listening
@@ -214,10 +259,28 @@ impl AppController {
                 icon_state,
                 st.last_transcript.is_some(),
                 st.secure_input_active,
+                st.kapitsa_models.clone(),
             )
         };
+        if kapitsa_models.is_empty() {
+            kapitsa_models.push(s.effective_kapitsa_model().to_string());
+        }
         let secure_input_warning = sec_active && !hotkeys::is_modifier_only_shortcut(&s.shortcut);
-        let api_key_missing = s.effective_api_key().is_empty();
+        let api_key_missing =
+            s.engine == DictationEngine::Cloud && s.effective_api_key().is_empty();
+        let local_warning = if s.engine == DictationEngine::Local {
+            if cohere_metal::find_helper_binary().is_none() {
+                Some("Cohere helper missing (run install-macos.sh)".to_string())
+            } else if !s.local_asr_model_ready() {
+                Some("Cohere model not exported (run setup script)".to_string())
+            } else if KapitsaManager::find_kapitsa_binary().is_none() {
+                Some("Kapitsa not installed (`brew install nace-ai/tap/kapitsa`)".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         tray::update(tray::TraySnapshot {
             icon_state,
@@ -226,6 +289,8 @@ impl AppController {
             permissions_ok: perms.all_granted(),
             secure_input_warning,
             api_key_missing,
+            local_warning,
+            kapitsa_models,
         });
     }
 
@@ -311,13 +376,35 @@ impl AppController {
 
     fn start_dictation(self: &Arc<Self>) {
         let s = self.settings_snapshot();
-        if s.effective_api_key().is_empty() {
-            overlay::show_notice(
-                "Set Gemini API Key in Vibo menu".into(),
-                overlay::NoticeKind::Warning,
-                s.overlay_position,
-            );
-            return;
+        match s.engine {
+            DictationEngine::Cloud => {
+                if s.effective_api_key().is_empty() {
+                    overlay::show_notice(
+                        "Set Gemini API Key in Vibo menu".into(),
+                        overlay::NoticeKind::Warning,
+                        s.overlay_position,
+                    );
+                    return;
+                }
+            }
+            DictationEngine::Local => {
+                if cohere_metal::find_helper_binary().is_none() {
+                    overlay::show_notice(
+                        "Cohere Metal helper missing".into(),
+                        overlay::NoticeKind::Error,
+                        s.overlay_position,
+                    );
+                    return;
+                }
+                if !s.local_asr_model_ready() {
+                    overlay::show_notice(
+                        "Export Cohere model first".into(),
+                        overlay::NoticeKind::Warning,
+                        s.overlay_position,
+                    );
+                    return;
+                }
+            }
         }
         if !permissions::check_microphone() {
             overlay::show_notice(
@@ -723,11 +810,11 @@ impl AppController {
         }
     }
 
-    pub fn cancel_current(&self) {
+    pub fn cancel_current(self: &Arc<Self>) {
         self.cancel_current_inner(true);
     }
 
-    fn cancel_current_inner(&self, rewarm: bool) {
+    fn cancel_current_inner(self: &Arc<Self>, rewarm: bool) {
         let (active, polishing) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.toggled_on = false;
@@ -779,10 +866,57 @@ impl AppController {
                     paste::copy_to_clipboard(&text);
                 }
             }
-            tray::TrayAction::ToggleSmartMode => {
-                self.update_settings(|s| s.smart_mode = !s.smart_mode);
+            tray::TrayAction::SetEngine(engine) => {
+                let s = self.update_settings(|s| s.engine = engine);
                 self.warm_asr();
                 self.refresh_tray();
+                overlay::show_notice(
+                    format!("Switched to {}", engine.label()),
+                    overlay::NoticeKind::Warning,
+                    s.overlay_position,
+                );
+            }
+            tray::TrayAction::OpenPostProcessPromptDialog => {
+                let current = self
+                    .settings_snapshot()
+                    .effective_post_process_prompt()
+                    .to_string();
+                let ctrl = Arc::clone(self);
+                tray::prompt_post_process_prompt_on_main(current, move |new_prompt| {
+                    let trimmed = new_prompt.trim().to_string();
+                    let is_default =
+                        trimmed.is_empty() || trimmed == settings::DEFAULT_POST_PROCESS_PROMPT;
+                    let saved = if trimmed.is_empty() {
+                        settings::DEFAULT_POST_PROCESS_PROMPT.to_string()
+                    } else {
+                        trimmed
+                    };
+                    let s = ctrl.update_settings(|s| s.post_process_prompt = saved);
+                    ctrl.refresh_tray();
+                    let notice = if is_default {
+                        "Post-processing prompt reset to default".to_string()
+                    } else {
+                        "Saved post-processing prompt".to_string()
+                    };
+                    overlay::show_notice(notice, overlay::NoticeKind::Warning, s.overlay_position);
+                });
+            }
+            tray::TrayAction::SelectKapitsaModel(model) => {
+                let trimmed = model.trim().to_string();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let s = self.update_settings(|s| s.local_kapitsa_model = trimmed.clone());
+                self.warm_asr();
+                self.refresh_tray();
+                overlay::show_notice(
+                    format!("Kapitsa model: {trimmed}"),
+                    overlay::NoticeKind::Warning,
+                    s.overlay_position,
+                );
+            }
+            tray::TrayAction::RefreshKapitsaModels => {
+                self.refresh_kapitsa_models_async();
             }
             tray::TrayAction::OpenCustomVocabularyDialog => {
                 let current = self.settings_snapshot().custom_vocabulary;
@@ -927,6 +1061,8 @@ impl AppController {
             tray::TrayAction::Quit => {
                 self.cancel_current_inner(false);
                 crate::asr::gemini_live::clear_standby();
+                CohereHelperManager::global().shutdown();
+                KapitsaManager::global().shutdown();
                 DispatchQueue::main().exec_async(|| {
                     if let Some(mtm) = MainThreadMarker::new() {
                         NSApplication::sharedApplication(mtm).terminate(None);
@@ -970,10 +1106,24 @@ fn short_error_label(err: &str) -> String {
         || lower.contains("unauthenticated")
     {
         "Invalid Gemini API Key".into()
+    } else if lower.contains("macos 26") {
+        "Cohere Metal requires macOS 26+".into()
+    } else if lower.contains("cohere") && lower.contains("not found") {
+        "Cohere model or helper missing".into()
+    } else if lower.contains("kapitsa") && lower.contains("not found") {
+        "Kapitsa binary not found".into()
     } else if lower.contains("timed out") {
-        "Gemini Live timed out".into()
+        if lower.contains("kapitsa") {
+            "Kapitsa timed out".into()
+        } else {
+            "Transcription timed out".into()
+        }
     } else if lower.contains("connect") || lower.contains("dns") || lower.contains("network") {
-        "Unable to reach Gemini Live".into()
+        if lower.contains("kapitsa") {
+            "Unable to reach Kapitsa".into()
+        } else {
+            "Unable to reach Gemini Live".into()
+        }
     } else {
         err.chars().take(44).collect()
     }

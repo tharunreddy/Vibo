@@ -1,8 +1,11 @@
 # Vibo
 
-**Vibo** is a **low-latency, low-RAM**, pure-Rust native macOS menu bar dictation app powered by **Gemini Transcribe Live 1** (`gemini-transcribe-live-1`).
+**Vibo** is a **low-latency, low-RAM** native macOS menu bar dictation app supporting both:
 
-Built directly on AppKit, CoreGraphics, and CoreAudio with zero Electron or WebView overhead, Vibo uses **~31 MB of RAM**, streams microphone audio over a pre-warmed WebSocket connection, and pastes finalized transcripts straight at your cursor in **~300 ms** (**~7 ms** local overhead) while preserving your clipboard.
+- **Cloud Mode** — **Gemini Transcribe Live 1** (`gemini-transcribe-live-1`, Smart Mode) over pre-warmed bidirectional WebSockets (~300 ms stop-to-paste, ~7 ms local overhead).
+- **Local Mode** — **Cohere Transcribe 2.0 Nano** running natively on Apple Silicon GPU via [`BradleyFarquharson/cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) (~16 ms ASR) followed by local **Kapitsa** LLM post-processing (`qwen3.6-35b-a3b`).
+
+Built directly on AppKit, CoreGraphics, and CoreAudio with zero Electron or WebView overhead, Vibo keeps a ~31 MB RAM footprint in Cloud Mode, cleanly reclaims local GPU/unified memory when switching modes or quitting, and pastes finalized transcripts straight at your cursor while preserving your clipboard.
 
 ---
 
@@ -18,9 +21,11 @@ Designed from the ground up to stay fast and out of your way:
 
 ## Features
 
-- **Low-Latency Streaming Transcription** — Connects to `gemini-transcribe-live-1` over bidirectional WebSockets with manual VAD (`activityStart` / `activityEnd`) and a pre-warmed **Standby Pool** (45 s overlapped socket rotation with 20 s keepalive pings) for near-instant dictation start.
-- **Smart Mode & Verbatim Mode** — Defaults to Gemini **Smart Mode** for clean, punctuated, self-corrected output; switch to **Verbatim** anytime from the menu bar.
-- **Custom Vocabulary & 88 Languages** — Add up to 1,000 custom vocabulary phrases via the native menu bar dialog for recognition biasing. Automatic multilingual detection & code-switching works out of the box, with optional BCP-47 language hints in `settings.json`.
+- **Cloud Mode (Gemini Transcribe Live 1)** — Connects to `gemini-transcribe-live-1` in **Smart Mode** over bidirectional WebSockets with manual VAD (`activityStart` / `activityEnd`), a pre-warmed **Standby Pool** (45 s overlapped socket rotation with 20 s keepalive pings), up to 1,000 custom vocabulary phrases, and automatic 88-language detection.
+- **Local Mode (Cohere Metal + Kapitsa)** —
+  - Runs **Cohere Transcribe 2.0 Nano** on Apple Silicon GPU via a bundled persistent Swift helper (`vibo-cohere-helper`) built on `cohere-metal`, streaming raw 16 kHz `f32` PCM over stdin/stdout with GPU clock keep-warm while recording.
+  - Polishes clean transcripts via local **Kapitsa** (`http://127.0.0.1:13122/v1`, defaulting to `qwen3.6-35b-a3b`), automatically reusing an already-running Kapitsa instance or managing a sidecar with clean teardown on mode switch or quit.
+  - Includes a native **Post-Processing Prompt…** editor (with **Reset to Default** and fixed `<transcript>…</transcript>` user framing) and a **Kapitsa Model** menu selector.
 - **Native macOS UI (Zero WebView)** —
   - Menu bar accessory app (`LSUIElement`) with a dynamic vector status icon (idle sparkle, coral-red listening indicator, cyan-to-violet polishing sparkle, and amber attention badge).
   - Non-activating dark obsidian floating pill overlay (`NSPanel`, forced `DarkAqua`) with a live 9-bar Hann-window FFT waveform, polishing spinner, and auto-dismissing status notices—legible over both Light and Dark windows and positioned on the screen under your cursor.
@@ -38,11 +43,14 @@ Designed from the ground up to stay fast and out of your way:
 
 ## Requirements
 
-- **macOS 13.0+** (Ventura or later)
+- **macOS 13.0+** for Cloud Mode; **macOS 26+ on Apple Silicon** with Swift 6+ for Local Mode (`cohere-metal` uses Metal 4 tensor ops)
 - **Rust** toolchain supporting **Edition 2024** (`rustc 1.85+`)
-- **Xcode Command Line Tools** (`codesign`, `sips`, `iconutil`) and `python3` (used by the install script to generate `Vibo.icns`)
-- A **Google Gemini API key** with access to `gemini-transcribe-live-1` ([how to create a Gemini API key](https://aistudio.google.com/docs/api-key))
+- **Xcode Command Line Tools** (`codesign`, `sips`, `iconutil`, `swift`) and `python3`
+- **Cloud Mode**: A **Google Gemini API key** with access to `gemini-transcribe-live-1` ([how to create a Gemini API key](https://aistudio.google.com/docs/api-key))
   - **Tip:** **Google AI Pro** subscribers receive **$10/month** in Google Cloud & Gemini API credits via the [Google Developer Program](https://developers.google.com/program) — see [how to claim monthly AI plan credits in Google AI Studio](https://aistudio.google.com/docs/google-ai-plans#claim-api-credits).
+- **Local Mode**:
+  - [Kapitsa](https://github.com/nace-ai/kapitsa) installed via Homebrew (`brew install nace-ai/tap/kapitsa`) with a downloaded model (default `qwen3.6-35b-a3b`)
+  - One-time Cohere Transcribe 2.0 Nano weight export via `./scripts/setup-cohere-metal-model.sh` (~871 MB in `~/.cache/cohere-metal/nano`)
 
 ---
 
@@ -76,9 +84,17 @@ cd Vibo
 ./scripts/install-macos.sh
 ```
 
-The install script builds the release binary, generates the `Vibo.icns` app icon, assembles `/Applications/Vibo.app`, ad-hoc signs it with `macos/Entitlements.plist`, resets TCC permissions so macOS prompts cleanly for the new signature, and launches Vibo.
+The install script builds the Rust release binary and (on Apple Silicon) the `vibo-cohere-helper` Swift Metal helper, generates `Vibo.icns`, assembles `/Applications/Vibo.app`, ad-hoc signs it with `macos/Entitlements.plist`, resets TCC permissions, and launches Vibo.
 
-### 2. Configure API Key & Permissions
+### 2. Optional: Export Cohere Metal Model (for Local Mode)
+
+```bash
+./scripts/setup-cohere-metal-model.sh
+```
+
+Then switch to **Engine → Local — Cohere Metal + Kapitsa** in the Vibo menu bar.
+
+### 3. Configure API Key (for Cloud Mode) & Permissions
 
 1. Click the **Vibo** icon in the macOS menu bar and select **Set Gemini API Key…** (Vibo immediately verifies the key and displays the connection RTT). If you don't have a key yet, see the [official Gemini API key documentation](https://aistudio.google.com/docs/api-key).
    - **Google AI Pro subscribers:** You get **$10/month** in Google Cloud & Gemini API credits through the [Google Developer Program](https://developers.google.com/program) that apply to your paid Gemini API key ([claim your monthly credits in AI Studio](https://aistudio.google.com/docs/google-ai-plans#claim-api-credits)).
@@ -87,7 +103,7 @@ The install script builds the release binary, generates the `Vibo.icns` app icon
    - **Microphone** — required to capture voice input.
    - **Accessibility** — required for global hotkeys and `Cmd+V` paste injection. Vibo automatically starts its hotkey listener as soon as Accessibility is granted.
 
-### 3. Dictate Anywhere
+### 4. Dictate Anywhere
 
 Focus any text field and press **`Right ⌥ + Right ⌘`**:
 
@@ -109,11 +125,17 @@ Most options can be changed directly from the menu bar; advanced options can be 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `engine` | `string` | `"cloud"` | Active dictation engine: `"cloud"` (Gemini Live) or `"local"` (Cohere Metal + Kapitsa). |
 | `gemini_api_key` | `string` | `""` | Gemini API key (falls back to `$GEMINI_API_KEY` if empty). Also supports `auth_tokens/...` ephemeral tokens. |
 | `gemini_live_endpoint` | `string` | `wss://generativelanguage.googleapis.com/.../BidiGenerateContent` | Custom `ws://` or `wss://` Gemini Live endpoint URL. |
-| `smart_mode` | `bool` | `true` | `true` for Gemini Smart Mode (`SMART`), `false` for `VERBATIM`. |
-| `language_codes` | `string[]` | `[]` | Optional BCP-47 language hints (e.g. `["en-US"]`). Empty enables automatic 88-language detection. |
-| `custom_vocabulary` | `string[]` | `[]` | Up to 1,000 recognition-biasing terms/phrases. |
+| `language_codes` | `string[]` | `[]` | Optional BCP-47 language hints for Cloud mode (e.g. `["en-US"]`). Empty enables automatic 88-language detection. |
+| `custom_vocabulary` | `string[]` | `[]` | Up to 1,000 recognition-biasing terms/phrases for Gemini Live (Cloud mode only). |
+| `local_asr_model_dir` | `string` | `""` | Exported `cohere-metal` model directory. Empty uses `$COHERE_METAL_DIR` or `~/.cache/cohere-metal/nano`. |
+| `local_asr_language` | `string` | `"en"` | Cohere Transcribe 2.0 Nano language (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or `auto`). |
+| `local_kapitsa_port` | `number` | `13122` | Loopback port for local Kapitsa server (shared with Handy to reuse a loaded model). |
+| `local_kapitsa_base_url` | `string` | `""` | Optional custom OpenAI-compatible base URL. Empty uses `http://127.0.0.1:<local_kapitsa_port>/v1`. |
+| `local_kapitsa_model` | `string` | `"qwen3.6-35b-a3b"` | Kapitsa model ID used for local post-processing. |
+| `post_process_prompt` | `string` | *(Handy Optimized 200T)* | System prompt sent verbatim to Kapitsa for local post-processing (editable from the menu bar). |
 | `shortcut` | `string` | `"option_right+command_right"` | `handy-keys` binding string (e.g. `"option+space"`, `"option_right"`, `"command_right"`). |
 | `shortcut_activation` | `string` | `"hold_or_toggle"` | `"hold_or_toggle"`, `"push_to_talk"`, or `"toggle"`. |
 | `hold_threshold_ms` | `number` | `300` | Hold duration (ms) distinguishing hold vs. tap in `hold_or_toggle` mode. |
@@ -139,7 +161,7 @@ Choose **Open Logs Folder** from the menu bar or inspect `~/Library/Logs/Vibo/`:
 - **`vibo.log.YYYY-MM-DD`** — Daily-rotating structured logs via `tracing` (7-day retention). Transcript text is never written to application logs.
 - **`transcriptions.jsonl`** — Append-only per-dictation latency records (`schema_version: 1`) containing:
   - `outcome` (`success`, `empty`, `silent`, `failed`, `cancelled`), `mode`, `model`, `standby_hit`
-  - Latency milestones in ms: `audio_duration_ms`, `mic_ready_ms`, `connect_ms`, `first_partial_ms`, `stop_to_eos_ms`, `eos_to_final_ms`, `stop_to_final_ms`, `paste_ms`, `stop_to_paste_ms`
+  - Latency milestones in ms: `audio_duration_ms`, `mic_ready_ms`, `connect_ms`, `first_partial_ms`, `stop_to_eos_ms`, `eos_to_final_ms`, `asr_ms`, `post_process_ms`, `post_process_model`, `stop_to_final_ms`, `paste_ms`, `stop_to_paste_ms`
   - `transcript_chars`, `transcript_words`, and (when `log_transcript_text` is `true`) `transcript`
 
 ---
@@ -160,10 +182,21 @@ RUST_LOG=debug cargo run
 
 ---
 
+## Acknowledgments & Credits
+
+Vibo's Local Mode and architecture build on outstanding open-source work:
+
+- **[`cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal)** by **[Bradley Farquharson](https://github.com/BradleyFarquharson)** (MIT License) — hand-written Metal 4 GPU kernels and Swift engine powering Vibo's local Cohere Transcribe 2.0 Nano ASR.
+- **[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)** by **Cohere Labs** (Apache 2.0) — the speech recognition model behind Local Mode.
+- **[Kapitsa](https://github.com/nace-ai/kapitsa)** by **[Nace AI](https://github.com/nace-ai)** (Apache 2.0) — fast local Apple Silicon LLM inference server powering Vibo's local transcript post-processing.
+- **[Handy](https://github.com/cjpais/Handy)** — `handy-keys` global shortcut library and local sidecar/post-processing design inspiration.
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
 
 ---
 
-*Vibo is an independent open-source project and is not affiliated with or endorsed by Google. Gemini is a trademark of Google LLC.*
+*Vibo is an independent open-source project and is not affiliated with or endorsed by Google, Cohere, or Nace AI. Gemini is a trademark of Google LLC.*

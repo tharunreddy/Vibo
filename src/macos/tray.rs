@@ -1,11 +1,15 @@
 //! Native macOS `NSStatusItem` menu bar + native `NSAlert` dialogs for API key,
-//! custom vocabulary, interactive shortcut capture, and permissions.
+//! custom vocabulary, post-processing prompt, interactive shortcut capture, and permissions.
 
 use crate::asr::gemini_live::GEMINI_MAX_CUSTOM_VOCABULARY;
 use crate::audio::capture;
 use crate::hotkeys;
+use crate::local::kapitsa::KapitsaManager;
 use crate::macos::permissions;
-use crate::settings::{self, OverlayPosition, Settings, ShortcutActivation, SoundTheme};
+use crate::settings::{
+    self, DEFAULT_POST_PROCESS_PROMPT, DictationEngine, OverlayPosition, Settings,
+    ShortcutActivation, SoundTheme,
+};
 use crate::telemetry;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -15,11 +19,11 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSAutoresizingMaskOptions, NSBezierPath,
-    NSBorderType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags,
-    NSFont, NSGradient, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSScrollView,
-    NSSecureTextField, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTextView,
-    NSVariableStatusItemLength,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
+    NSAutoresizingMaskOptions, NSBezierPath, NSBorderType, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEventModifierFlags, NSFont, NSGradient, NSImage, NSMenu,
+    NSMenuDelegate, NSMenuItem, NSScrollView, NSSecureTextField, NSStatusBar, NSStatusItem,
+    NSTextAlignment, NSTextField, NSTextView, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
@@ -36,8 +40,11 @@ pub enum TrayIconState {
 pub enum TrayAction {
     Cancel,
     CopyLastTranscript,
-    ToggleSmartMode,
+    SetEngine(DictationEngine),
     OpenCustomVocabularyDialog,
+    OpenPostProcessPromptDialog,
+    SelectKapitsaModel(String),
+    RefreshKapitsaModels,
     SelectMicrophone(Option<String>),
     SetShortcut(String),
     RecordShortcutInteractive,
@@ -61,17 +68,22 @@ pub struct TraySnapshot {
     pub permissions_ok: bool,
     pub secure_input_warning: bool,
     pub api_key_missing: bool,
+    pub local_warning: Option<String>,
+    pub kapitsa_models: Vec<String>,
 }
 
 struct MenuTargetIvars {
     on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
     mic_names: RefCell<Vec<String>>,
     selected_mic: RefCell<Option<String>>,
+    kapitsa_models: RefCell<Vec<String>>,
+    is_local_engine: Cell<bool>,
 }
 
 const TAG_CANCEL: isize = 1;
 const TAG_COPY_LAST: isize = 2;
-const TAG_TOGGLE_SMART: isize = 3;
+const TAG_ENGINE_CLOUD: isize = 3;
+const TAG_ENGINE_LOCAL: isize = 4;
 const TAG_MIC_DEFAULT: isize = 5;
 const TAG_RECORD_SHORTCUT: isize = 6;
 const TAG_PRESET_R_OPT_CMD: isize = 7;
@@ -91,12 +103,14 @@ const TAG_TOGGLE_TRAILING_SPACE: isize = 25;
 const TAG_CUSTOM_VOCAB: isize = 26;
 const TAG_WORD_STATS: isize = 27;
 const TAG_MIC_SUBMENU: isize = 28;
+const TAG_POST_PROCESS_PROMPT: isize = 29;
 const TAG_API_KEY: isize = 20;
 const TAG_PERMISSIONS: isize = 21;
 const TAG_OPEN_SETTINGS: isize = 22;
 const TAG_OPEN_LOGS: isize = 23;
 const TAG_QUIT: isize = 24;
 const TAG_MIC_BASE: isize = 1000;
+const TAG_KAPITSA_MODEL_BASE: isize = 2000;
 
 define_class!(
     #[unsafe(super(objc2_foundation::NSObject))]
@@ -123,6 +137,9 @@ define_class!(
                 let mic_menu = build_mic_submenu(mtm, self, selected.as_deref(), &devices);
                 mic_root.setSubmenu(Some(&mic_menu));
             }
+            if self.ivars().is_local_engine.get() {
+                (self.ivars().on_action)(TrayAction::RefreshKapitsaModels);
+            }
         }
     }
 
@@ -137,8 +154,10 @@ define_class!(
             let action = match tag {
                 TAG_CANCEL => Some(TrayAction::Cancel),
                 TAG_COPY_LAST => Some(TrayAction::CopyLastTranscript),
-                TAG_TOGGLE_SMART => Some(TrayAction::ToggleSmartMode),
+                TAG_ENGINE_CLOUD => Some(TrayAction::SetEngine(DictationEngine::Cloud)),
+                TAG_ENGINE_LOCAL => Some(TrayAction::SetEngine(DictationEngine::Local)),
                 TAG_CUSTOM_VOCAB => Some(TrayAction::OpenCustomVocabularyDialog),
+                TAG_POST_PROCESS_PROMPT => Some(TrayAction::OpenPostProcessPromptDialog),
                 TAG_MIC_DEFAULT => Some(TrayAction::SelectMicrophone(None)),
                 TAG_RECORD_SHORTCUT => Some(TrayAction::RecordShortcutInteractive),
                 TAG_PRESET_R_OPT_CMD => Some(TrayAction::SetShortcut("option_right+command_right".into())),
@@ -160,6 +179,15 @@ define_class!(
                 TAG_OPEN_SETTINGS => Some(TrayAction::OpenSettingsFile),
                 TAG_OPEN_LOGS => Some(TrayAction::OpenLogsFolder),
                 TAG_QUIT => Some(TrayAction::Quit),
+                t if t >= TAG_KAPITSA_MODEL_BASE => {
+                    let idx = (t - TAG_KAPITSA_MODEL_BASE) as usize;
+                    self.ivars()
+                        .kapitsa_models
+                        .borrow()
+                        .get(idx)
+                        .cloned()
+                        .map(TrayAction::SelectKapitsaModel)
+                }
                 t if t >= TAG_MIC_BASE => {
                     let idx = (t - TAG_MIC_BASE) as usize;
                     self.ivars()
@@ -187,6 +215,8 @@ impl ViboMenuTarget {
             on_action,
             mic_names: RefCell::new(Vec::new()),
             selected_mic: RefCell::new(None),
+            kapitsa_models: RefCell::new(Vec::new()),
+            is_local_engine: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -477,7 +507,10 @@ pub fn update(snapshot: TraySnapshot) {
 }
 
 fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
-    let warning = !snap.permissions_ok || snap.secure_input_warning || snap.api_key_missing;
+    let warning = !snap.permissions_ok
+        || snap.secure_input_warning
+        || snap.api_key_missing
+        || snap.local_warning.is_some();
     let icon_key = (snap.icon_state, warning);
     if inner.last_icon.get() != Some(icon_key) {
         set_status_icon(mtm, &inner.status_item, snap.icon_state, warning);
@@ -489,15 +522,22 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
 
     let t = &inner.target;
     let s = &snap.settings;
+    t.ivars()
+        .is_local_engine
+        .set(s.engine == DictationEngine::Local);
     menu.setDelegate(Some(ProtocolObject::from_ref(&**t)));
 
-    menu.addItem(&make_header(
-        mtm,
-        &format!(
+    let header_title = match s.engine {
+        DictationEngine::Cloud => format!(
             "Vibo v{} — Gemini Transcribe Live 1",
             env!("CARGO_PKG_VERSION")
         ),
-    ));
+        DictationEngine::Local => format!(
+            "Vibo v{} — Local (Cohere + Kapitsa)",
+            env!("CARGO_PKG_VERSION")
+        ),
+    };
+    menu.addItem(&make_header(mtm, &header_title));
     let word_stats_item = make_header(mtm, &telemetry::word_stats().menu_label());
     word_stats_item.setTag(TAG_WORD_STATS);
     menu.addItem(&word_stats_item);
@@ -516,6 +556,10 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
             true,
             false,
         ));
+    }
+    if let Some(local_warn) = &snap.local_warning {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&make_header(mtm, &format!("⚠ {local_warn}")));
     }
     if !snap.permissions_ok {
         menu.addItem(&make_item(
@@ -562,33 +606,96 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-    // Mode toggle & custom vocabulary
-    menu.addItem(&make_item(
+    // Engine selector submenu (Cloud vs Local)
+    let engine_menu = NSMenu::new(mtm);
+    engine_menu.setAutoenablesItems(false);
+    engine_menu.addItem(&make_item(
         mtm,
-        "Smart Mode (Transcribe Live 1)",
+        "Cloud — Gemini Transcribe Live 1",
         "",
-        TAG_TOGGLE_SMART,
+        TAG_ENGINE_CLOUD,
         t,
         true,
-        s.smart_mode,
+        s.engine == DictationEngine::Cloud,
     ));
-    let vocab_count =
-        settings::normalize_custom_vocabulary(&s.custom_vocabulary, GEMINI_MAX_CUSTOM_VOCABULARY)
+    engine_menu.addItem(&make_item(
+        mtm,
+        "Local — Cohere Metal + Kapitsa",
+        "",
+        TAG_ENGINE_LOCAL,
+        t,
+        true,
+        s.engine == DictationEngine::Local,
+    ));
+    let engine_root = make_header(mtm, &format!("Engine ({})", s.engine.label()));
+    engine_root.setEnabled(true);
+    engine_root.setSubmenu(Some(&engine_menu));
+    menu.addItem(&engine_root);
+
+    // Mode-specific controls
+    match s.engine {
+        DictationEngine::Cloud => {
+            let vocab_count = settings::normalize_custom_vocabulary(
+                &s.custom_vocabulary,
+                GEMINI_MAX_CUSTOM_VOCABULARY,
+            )
             .len();
-    let vocab_title = if vocab_count == 0 {
-        "Custom Vocabulary…".to_string()
-    } else {
-        format!("Custom Vocabulary ({vocab_count})…")
-    };
-    menu.addItem(&make_item(
-        mtm,
-        &vocab_title,
-        "",
-        TAG_CUSTOM_VOCAB,
-        t,
-        true,
-        false,
-    ));
+            let vocab_title = if vocab_count == 0 {
+                "Custom Vocabulary…".to_string()
+            } else {
+                format!("Custom Vocabulary ({vocab_count})…")
+            };
+            menu.addItem(&make_item(
+                mtm,
+                &vocab_title,
+                "",
+                TAG_CUSTOM_VOCAB,
+                t,
+                true,
+                false,
+            ));
+        }
+        DictationEngine::Local => {
+            menu.addItem(&make_item(
+                mtm,
+                "Post-Processing Prompt…",
+                "",
+                TAG_POST_PROCESS_PROMPT,
+                t,
+                true,
+                false,
+            ));
+
+            *t.ivars().kapitsa_models.borrow_mut() = snap.kapitsa_models.clone();
+            let active_model = s.effective_kapitsa_model();
+            let has_exact_match = snap
+                .kapitsa_models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(active_model));
+            let kap_menu = NSMenu::new(mtm);
+            kap_menu.setAutoenablesItems(false);
+            for (idx, model_id) in snap.kapitsa_models.iter().enumerate() {
+                let checked = if has_exact_match {
+                    model_id.eq_ignore_ascii_case(active_model)
+                } else {
+                    KapitsaManager::model_matches(model_id, active_model)
+                };
+                kap_menu.addItem(&make_item(
+                    mtm,
+                    model_id,
+                    "",
+                    TAG_KAPITSA_MODEL_BASE + idx as isize,
+                    t,
+                    true,
+                    checked,
+                ));
+            }
+            let kap_root = make_header(mtm, &format!("Kapitsa Model ({active_model})"));
+            kap_root.setEnabled(true);
+            kap_root.setSubmenu(Some(&kap_menu));
+            menu.addItem(&kap_root);
+        }
+    }
 
     // Microphone submenu (device list is refreshed lazily in menuWillOpen: to avoid
     // synchronous CoreAudio HAL enumeration on every dictation state transition).
@@ -773,15 +880,17 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
     menu.addItem(&prefs_root);
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&make_item(
-        mtm,
-        "Set Gemini API Key…",
-        "",
-        TAG_API_KEY,
-        t,
-        true,
-        false,
-    ));
+    if s.engine == DictationEngine::Cloud {
+        menu.addItem(&make_item(
+            mtm,
+            "Set Gemini API Key…",
+            "",
+            TAG_API_KEY,
+            t,
+            true,
+            false,
+        ));
+    }
     menu.addItem(&make_item(
         mtm,
         "Permissions…",
@@ -928,6 +1037,81 @@ pub fn prompt_custom_vocabulary_on_main(
             let parsed =
                 settings::parse_custom_vocabulary_input(&raw, GEMINI_MAX_CUSTOM_VOCABULARY);
             on_save(parsed);
+        }
+    });
+}
+
+/// Shows a native modal alert to view or edit the Kapitsa post-processing system prompt.
+pub fn prompt_post_process_prompt_on_main(
+    current_prompt: String,
+    on_save: impl FnOnce(String) + Send + 'static,
+) {
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str("Post-Processing Prompt"));
+        alert.setInformativeText(&NSString::from_str(
+            "System prompt sent verbatim to Kapitsa to polish Cohere transcripts.\nTranscripts are always wrapped in <transcript>…</transcript>. Press ⌘↵ to save.",
+        ));
+        let save_btn = alert.addButtonWithTitle(&NSString::from_str("Save"));
+        let _reset_btn = alert.addButtonWithTitle(&NSString::from_str("Reset to Default"));
+        let _cancel_btn = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+
+        let scroll_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(460.0, 260.0));
+        let scroll = NSScrollView::initWithFrame(mtm.alloc(), scroll_frame);
+        scroll.setBorderType(NSBorderType::BezelBorder);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setDrawsBackground(true);
+
+        let content_size = scroll.contentSize();
+        let text_view = NSTextView::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::new(0.0, 0.0), content_size),
+        );
+        text_view.setEditable(true);
+        text_view.setSelectable(true);
+        text_view.setRichText(false);
+        text_view.setImportsGraphics(false);
+        text_view.setAllowsUndo(true);
+        text_view.setAutomaticQuoteSubstitutionEnabled(false);
+        text_view.setAutomaticDashSubstitutionEnabled(false);
+        text_view.setAutomaticTextReplacementEnabled(false);
+        text_view.setAutomaticSpellingCorrectionEnabled(false);
+        text_view.setContinuousSpellCheckingEnabled(false);
+        text_view.setDrawsBackground(true);
+        text_view.setFont(Some(&NSFont::systemFontOfSize(12.5)));
+        text_view.setTextContainerInset(NSSize::new(6.0, 6.0));
+        text_view.setMinSize(NSSize::new(0.0, content_size.height));
+        text_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
+        text_view.setVerticallyResizable(true);
+        text_view.setHorizontallyResizable(false);
+        text_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        if let Some(container) = unsafe { text_view.textContainer() } {
+            container.setContainerSize(NSSize::new(content_size.width, f64::MAX));
+            container.setWidthTracksTextView(true);
+        }
+        text_view.setString(&NSString::from_str(&current_prompt));
+
+        scroll.setDocumentView(Some(&text_view));
+        alert.setAccessoryView(Some(&scroll));
+        alert.layout();
+        save_btn.setKeyEquivalent(&NSString::from_str("\r"));
+        save_btn.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        let _ = alert.window().makeFirstResponder(Some(&text_view));
+
+        let response = alert.runModal();
+        if response == NSAlertFirstButtonReturn {
+            let raw = text_view.string().to_string();
+            on_save(raw);
+        } else if response == NSAlertSecondButtonReturn {
+            on_save(DEFAULT_POST_PROCESS_PROMPT.to_string());
         }
     });
 }
