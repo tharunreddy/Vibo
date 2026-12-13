@@ -2,6 +2,13 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [0.2.1] - 2026-12-12
+
+### Reliability & Bug Fixes
+
+- **Finalize on `ACTIVITY_END` with interim fallback** — Handled top-level `voiceActivity.type == "ACTIVITY_END"` frames after `activityEnd` so sessions resolve immediately (~100 ms) instead of hanging in **Polishing…** for 15 s when Gemini Smart Mode omits `inputTranscription`/`generationComplete` (for example on edit-like phrases such as *"Delete it."* or *"Scratch that."*), falling back to the last interim transcript when no final transcript was committed.
+- **ASR callback deadlock fix & escalating connect timeout** — Replaced the session callback mutex with a re-entrant `CallbackGate` so mid-recording `on_error` handlers can cancel their own session without deadlocking a Tokio worker, and escalated per-attempt WebSocket connect timeouts (2 s, 4 s, 8 s) within the 10 s overall deadline.
+
 ## [0.2.0] - 2026-12-10
 
 ### Changed

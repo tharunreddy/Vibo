@@ -507,6 +507,24 @@ impl GeminiProtocol {
             }
         }
     }
+
+    fn resolve_final_transcript(&mut self) -> String {
+        let committed = self.final_text.trim();
+        if !committed.is_empty() {
+            return committed.to_string();
+        }
+        let fallback = self.last_partial.trim();
+        if !fallback.is_empty() {
+            let text = fallback.to_string();
+            tracing::info!(
+                fallback_chars = text.chars().count(),
+                "Gemini Live ended activity without a final transcript; falling back to interim text"
+            );
+            self.final_text.clone_from(&text);
+            return text;
+        }
+        String::new()
+    }
 }
 
 impl WsProtocol for GeminiProtocol {
@@ -551,7 +569,17 @@ impl WsProtocol for GeminiProtocol {
         if let Some(go_away) = event.get("goAway").filter(|v| !v.is_null()) {
             tracing::warn!(go_away = %go_away, "Gemini Live sent goAway");
         }
+        let activity_ended = event
+            .get("voiceActivity")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            == Some("ACTIVITY_END");
+
         let Some(server_content) = event.get("serverContent").filter(|v| !v.is_null()) else {
+            if activity_ended && ended {
+                self.received_final = true;
+                return Ok(ProtocolEvent::Final(self.resolve_final_transcript()));
+            }
             if ended {
                 let keys: Vec<&str> = event
                     .as_object()
@@ -582,29 +610,37 @@ impl WsProtocol for GeminiProtocol {
             }
         }
 
-        let turn_finished = server_content
-            .get("generationComplete")
-            .and_then(Value::as_bool)
-            == Some(true)
-            || server_content.get("turnComplete").and_then(Value::as_bool) == Some(true);
-        if turn_finished && ended {
-            self.received_final = true;
-            return Ok(ProtocolEvent::Final(self.final_text.trim().to_string()));
-        }
-
         let interim = server_content
             .get("interimInputTranscription")
             .filter(|v| !v.is_null())
             .and_then(|v| v.get("text"))
             .and_then(Value::as_str);
 
+        let mut interim_changed = false;
         if let Some(interim) = interim {
             let partial = combine_utterances(&self.final_text, interim);
-            if partial == self.last_partial {
+            if partial != self.last_partial {
+                self.last_partial.clone_from(&partial);
+                interim_changed = true;
+            }
+        }
+
+        let turn_finished = server_content
+            .get("generationComplete")
+            .and_then(Value::as_bool)
+            == Some(true)
+            || server_content.get("turnComplete").and_then(Value::as_bool) == Some(true)
+            || activity_ended;
+        if turn_finished && ended {
+            self.received_final = true;
+            return Ok(ProtocolEvent::Final(self.resolve_final_transcript()));
+        }
+
+        if interim.is_some() {
+            if !interim_changed {
                 return Ok(ProtocolEvent::Ignore);
             }
-            self.last_partial.clone_from(&partial);
-            return Ok(ProtocolEvent::Partial(partial));
+            return Ok(ProtocolEvent::Partial(self.last_partial.clone()));
         }
 
         if committed_update {
@@ -1512,5 +1548,135 @@ mod tests {
             .unwrap();
         assert_eq!(ev, ProtocolEvent::Partial("hello".into()));
         assert!(proto.has_transcript());
+    }
+
+    #[test]
+    fn activity_end_falls_back_to_interim_when_smart_mode_omits_final() {
+        let mut proto = GeminiProtocol::new(
+            ("wss://example".into(), "k".into()),
+            TranscriptionMode::Smart,
+        );
+
+        let ev = proto
+            .on_text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"Delete it."}}}"#,
+                false,
+            )
+            .unwrap();
+        assert_eq!(ev, ProtocolEvent::Partial("Delete it.".into()));
+
+        // ACTIVITY_END before our activityEnd is sent must be ignored.
+        let ev = proto
+            .on_text(
+                r#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"1s"}}"#,
+                false,
+            )
+            .unwrap();
+        assert_eq!(ev, ProtocolEvent::Ignore);
+
+        // Once activityEnd has been sent, ACTIVITY_END resolves immediately with the interim text.
+        let ev = proto
+            .on_text(
+                r#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"1.15s"}}"#,
+                true,
+            )
+            .unwrap();
+        assert_eq!(ev, ProtocolEvent::Final("Delete it.".into()));
+    }
+
+    #[test]
+    fn activity_end_without_speech_or_server_content_resolves_empty() {
+        let mut proto = GeminiProtocol::new(
+            ("wss://example".into(), "k".into()),
+            TranscriptionMode::Smart,
+        );
+        let ev = proto
+            .on_text(
+                r#"{"serverContent":{},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"1s"}}"#,
+                true,
+            )
+            .unwrap();
+        assert_eq!(ev, ProtocolEvent::Final(String::new()));
+
+        let mut proto_no_sc = GeminiProtocol::new(
+            ("wss://example".into(), "k".into()),
+            TranscriptionMode::Smart,
+        );
+        proto_no_sc
+            .on_text(
+                r#"{"serverContent":{"interimInputTranscription":{"text":"Scratch that."}}}"#,
+                false,
+            )
+            .unwrap();
+        let ev = proto_no_sc
+            .on_text(
+                r#"{"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"1.2s"}}"#,
+                true,
+            )
+            .unwrap();
+        assert_eq!(ev, ProtocolEvent::Final("Scratch that.".into()));
+    }
+
+    #[tokio::test]
+    async fn smart_mode_activity_end_without_final_resolves_interim_immediately() {
+        let (endpoint, server_task) = mock_server(|mut socket, _| async move {
+            let _ = socket.next().await; // activityStart
+            let mut sent_interim = false;
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let val: Value = serde_json::from_str(&text).unwrap();
+                if val["realtimeInput"].get("activityEnd").is_some() {
+                    break;
+                }
+                if !sent_interim {
+                    sent_interim = true;
+                    socket
+                        .send(Message::Text(
+                            json!({"serverContent": {"interimInputTranscription": {"text": "Delete it."}}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+            // Simulate SMART mode erasing the edit command: no inputTranscription, only ACTIVITY_END.
+            socket
+                .send(Message::Text(
+                    json!({
+                        "serverContent": {},
+                        "voiceActivity": {"type": "ACTIVITY_END", "audioOffset": "1.15s"}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let pool = Arc::new(StandbyPool::new());
+        let session = Box::new(
+            start_session_with_pool(
+                pool,
+                &endpoint,
+                "test-key",
+                &GeminiSessionConfig::default(),
+                Arc::new(|_| {}),
+                Arc::new(|_| {}),
+            )
+            .unwrap(),
+        );
+
+        session.feed_pcm(&vec![0.1_f32; 2000]).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stop_at = Instant::now();
+        let result = session.finish(stop_at).await.unwrap();
+        server_task.await.unwrap();
+
+        assert_eq!(result.text, "Delete it.");
+        assert!(
+            stop_at.elapsed() < Duration::from_secs(2),
+            "should resolve on ACTIVITY_END instead of hanging until finalize timeout"
+        );
     }
 }
