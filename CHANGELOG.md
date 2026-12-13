@@ -2,6 +2,12 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.1.0] - 2026-12-13
+
+### Changed
+
+- **8-bit Cohere Metal decoder precision** — Switched `vibo-cohere-helper` from `cohere-metal`'s default 4-bit decoder quantization to full 8-bit (`Engine.DecoderPrecision.int8`) in both eager and lazy model loads, improving accuracy on rare terms, proper nouns, and non-English speech at ~2 ms extra median latency.
+
 ## [1.0.2] - 2026-12-13
 
 ### Security, Safety & Correctness Hardening

@@ -178,6 +178,8 @@ private func writeResponse(_ response: Response) {
     }
 }
 
+private let decoderPrecision: Engine.DecoderPrecision = .int8
+
 private func resolveFolder(_ raw: String?) -> URL {
     if let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         let expanded = NSString(string: raw.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -242,11 +244,15 @@ struct HelperMain {
                 }
                 let t0 = CFAbsoluteTimeGetCurrent()
                 do {
-                    let created = try CohereTranscriber(folder: folder, preload: true)
+                    let created = try CohereTranscriber(
+                        folder: folder,
+                        int4: decoderPrecision.int4Roles,
+                        preload: true
+                    )
                     let loadMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                     transcriber = created
                     loadedFolderPath = folder.path
-                    logStderr(String(format: "loaded model from %@ in %.1f ms", folder.path, loadMs))
+                    logStderr(String(format: "loaded model from %@ (decoder=%@) in %.1f ms", folder.path, decoderPrecision.rawValue, loadMs))
                     writeResponse(.ok(loaded: true, alreadyLoaded: false, loadMs: loadMs))
                 } catch {
                     logStderr("load failed: \(error.localizedDescription)")
@@ -309,7 +315,11 @@ struct HelperMain {
                         loadedFolderPath = nil
                     }
                     do {
-                        let created = try CohereTranscriber(folder: folder, preload: true)
+                        let created = try CohereTranscriber(
+                            folder: folder,
+                            int4: decoderPrecision.int4Roles,
+                            preload: true
+                        )
                         transcriber = created
                         loadedFolderPath = folder.path
                     } catch {
