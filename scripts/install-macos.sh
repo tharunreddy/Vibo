@@ -163,6 +163,9 @@ fi
 
 echo "==> Signing ${APP_NAME}.app with Entitlements.plist..."
 if [[ -n "$HELPER_BIN" ]]; then
+    if [[ -n "$HELPER_BUNDLE" ]]; then
+        codesign --force --sign - "$STAGE_APP/Contents/Helpers/cohere-metal/$(basename "$HELPER_BUNDLE")"
+    fi
     codesign --force --sign - "$STAGE_APP/Contents/Helpers/cohere-metal/vibo-cohere-helper"
 fi
 codesign --force --sign - --entitlements "$ROOT_DIR/macos/Entitlements.plist" "$STAGE_APP"
