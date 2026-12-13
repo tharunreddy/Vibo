@@ -20,14 +20,14 @@ Switch engines anytime from the menu bar (**Engine** submenu). Smart Mode post-p
 | :--- | :--- | :--- |
 | **Speech Recognition** | **Gemini Transcribe Live 1** (`gemini-transcribe-live-1`) over pre-warmed WebSockets | **Cohere Transcribe 2.0 Nano** on Apple Silicon GPU via [`cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) |
 | **Text Polishing** | Built-in Gemini Smart Mode | Local [**Kapitsa**](https://github.com/nace-ai/kapitsa) LLM (`qwen3.6-35b-a3b` default) with customizable prompt |
-| **Median Stop → Paste** | **~299 ms** (~6.7 ms local overhead) | **~180 ms** (~30 ms ASR + ~139 ms LLM + ~8 ms overhead) |
+| **Median Stop → Paste** | **~299 ms** (~6.7 ms local overhead) | **~175 ms** (~36 ms ASR + ~135 ms LLM + ~4.6 ms overhead) |
 | **Memory Requirement** | **~31 MB RAM** (~44 MB RSS) — runs on any Mac | **Apple Silicon with ample RAM — 48 GB+ unified memory recommended** |
 | **macOS Requirement** | macOS 13.0+ (Apple Silicon or Intel) | macOS 26+ on Apple Silicon (Metal 4 tensor ops) |
 | **Languages** | Auto-detects 88 languages + up to 1,000 custom vocabulary phrases | 14 languages (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or `auto`) |
 | **Privacy / Network** | Streams audio to Gemini Live API | 100% on-device — zero audio or text leaves your Mac |
 
 > [!IMPORTANT]
-> **Local Mode RAM Requirement (48 GB+ Recommended):** Local Mode can only run reliably if your MacBook has enough unified memory — **preferably 48 GB or more**. It keeps both **Cohere Transcribe 2.0 Nano** (~1 GB on Metal GPU) and the local **Kapitsa** post-processing model (`qwen3.6-35b-a3b`, ~20+ GB in unified memory) resident alongside macOS and your everyday apps. If your Mac has less RAM (e.g., 16–24 GB), use **Cloud Mode** instead (~31 MB RAM). Switching back to Cloud Mode or quitting Vibo immediately releases all local GPU/unified memory.
+> **Local Mode RAM Requirement (48 GB+ Recommended):** Local Mode can only run reliably if your MacBook has enough unified memory — **preferably 48 GB or more**. It keeps both **Cohere Transcribe 2.0 Nano** (~464 MB `q8`/`q8` on Metal GPU) and the local **Kapitsa** post-processing model (`qwen3.6-35b-a3b`, ~21.9 GB in unified memory) resident alongside macOS and your everyday apps. If your Mac has less RAM (e.g., 16–24 GB), use **Cloud Mode** instead (~31 MB RAM). Switching back to Cloud Mode or quitting Vibo immediately releases all local GPU/unified memory.
 
 ---
 
@@ -73,7 +73,7 @@ This builds the Rust release binary (and on Apple Silicon, the bundled `vibo-coh
 #### Option B: Local Mode (Requires Apple Silicon + Preferably 48 GB+ RAM)
 1. Click the **Vibo** icon in the menu bar and select **Engine → Local — Cohere Metal + Kapitsa**.
 2. On first use, Vibo automatically handles the entire setup in the background (progress is shown in the menu bar, and switching back to Cloud Mode cancels it cleanly):
-   - Exports **Cohere Transcribe 2.0 Nano** Metal weights (~550 MB pre-quantized `q8`/`q8` to `~/.cache/cohere-metal/nano`) from the pinned `cohere-metal` revision.
+   - Exports **Cohere Transcribe 2.0 Nano** Metal weights (~464 MB pre-quantized `q8`/`q8` to `~/.cache/cohere-metal/nano`) from the pinned `cohere-metal` revision.
    - Installs **Kapitsa** via Homebrew (`brew install nace-ai/tap/kapitsa`) if not already installed.
    - Downloads the default post-processing model (`qwen3.6-35b-a3b`) if not already present.
    - Reuses an already-running Kapitsa server on port `13122` when compatible, or manages its own sidecar with clean teardown on mode switch or quit.
@@ -119,24 +119,24 @@ Focus any text field and use **`Right ⌥ + Right ⌘`** (default):
 ### Footprint
 - **Cloud Mode Memory**: **~31 MB** physical memory footprint (~44 MB RSS) in Activity Monitor, `0.0%` idle CPU, and zero idle wakeups thanks to blocking event-driven hotkeys.
 - **Compact App Bundle**: **~6.4 MB** `/Applications/Vibo.app` (`4.3 MB` Rust binary + `1.4 MB` Swift Metal helper + chimes/icon).
-- **Minimal Local Overhead**: **~7–8 ms** end-to-end overhead inside Vibo (audio stop/drain, pre-snapshotted clipboard handoff, and cached `Cmd+V` injection).
+- **Minimal Local Overhead**: **~4.6–6.7 ms** end-to-end overhead inside Vibo (audio stop/drain, zero-copy PCM IPC, pre-snapshotted clipboard handoff, and cached `Cmd+V` injection).
 
 ### Observed Latencies
 
 Live per-run latency is always shown in the Vibo menu bar and recorded in `~/Library/Logs/Vibo/transcriptions.jsonl`.
 
-#### Local Mode (`cohere-metal` + Kapitsa `qwen3.6-35b-a3b`)
+#### Local Mode (`cohere-metal` `q8`/`q8` + Kapitsa `qwen3.6-35b-a3b`)
 
-Measured across 19 warm real-world dictation sessions on Apple Silicon (1.3–18.1 s clips, after one-time model load and first prompt prefill):
+Measured across 19 warm real-world dictation sessions on Apple Silicon (`v1.2.0`, 0.8–16.8 s clips, after one-time model load and first prompt prefill):
 
 | Stage | Metric | Median (p50) | p90 | Range (min–max) | What it measures |
 | --- | --- | ---: | ---: | ---: | --- |
-| **Stop → Paste (End-to-End)** | `stop_to_paste_ms` | **180 ms** | 240 ms | 106–335 ms | Releasing the hotkey to polished text pasted at your cursor |
-| **Cohere Metal ASR** | `asr_ms` | **30.4 ms** | 36.3 ms | 15.7–69.1 ms | On-GPU Metal 4 transcription via `vibo-cohere-helper` |
-| **Kapitsa Post-Processing** | `post_process_ms` | **139 ms** | 186 ms | 87–258 ms | Local `qwen3.6-35b-a3b` cleanup over pooled loopback HTTP |
-| **Audio Stop & Drain** | `stop_to_eos_ms` | **0.4 ms** | 0.6 ms | 0.2–0.6 ms | Hotkey release through lock-free ring-buffer drain |
-| **Cursor Paste** | `paste_ms` | **1.3 ms** | 1.7 ms | 0.6–1.7 ms | Pre-snapshotted `NSPasteboard` handoff and cached `Cmd+V` injection |
-| **Local Overhead (Vibo)** | `stop_to_paste_ms − eos_to_final_ms` | **8.0 ms** | 9.8 ms | 3.9–18.5 ms | Total Vibo overhead outside ASR and LLM inference |
+| **Stop → Paste (End-to-End)** | `stop_to_paste_ms` | **175 ms** | 288 ms | 100–289 ms | Releasing the hotkey to polished text pasted at your cursor |
+| **Cohere Metal ASR** | `asr_ms` | **35.8 ms** | 55.7 ms | 8.2–71.1 ms | On-GPU Metal 4 8-bit transcription via `vibo-cohere-helper` |
+| **Kapitsa Post-Processing** | `post_process_ms` | **135 ms** | 212 ms | 89–226 ms | Local `qwen3.6-35b-a3b` cleanup (`--profile fast`, pooled loopback HTTP) |
+| **Audio Stop & Drain** | `stop_to_eos_ms` | **0.2 ms** | 0.3 ms | 0.1–0.6 ms | Hotkey release through lock-free ring-buffer drain |
+| **Cursor Paste** | `paste_ms` | **2.8 ms** | 7.2 ms | 1.2–7.5 ms | Pre-snapshotted `NSPasteboard` handoff and cached `Cmd+V` injection |
+| **Local Overhead (Vibo)** | `stop_to_paste_ms − (asr_ms + post_process_ms)` | **4.6 ms** | 8.6 ms | 2.3–9.4 ms | Total Vibo overhead outside ASR and LLM inference (drain, IPC, paste) |
 
 #### Cloud Mode (`gemini-transcribe-live-1`)
 
