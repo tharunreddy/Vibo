@@ -2,6 +2,15 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.0.1] - 2026-12-13
+
+### Reliability & Bug Fixes
+
+- **Cohere Metal IPC timeout & hang recovery** — Extracted `vibo-cohere-helper` management into `src/local/cohere_helper.rs` with atomic PID tracking, load/transcribe timeouts, and automatic force-kill + respawn if the helper ever hangs; fixed Swift helper truncated-PCM EOF exit (`break readLoop`) and sample-count bounds checks.
+- **Custom OpenAI-compatible post-processing endpoints** — Honored custom `local_kapitsa_base_url` overrides without starting or requiring a local Kapitsa binary, and enabled model discovery against custom `/models` endpoints.
+- **Sidecar & Kapitsa lifecycle hardening** — Added startup orphan Kapitsa reaping (even in Cloud Mode), graceful `SIGTERM`/`SIGINT` handling, off-main-thread sidecar teardown on quit, exact `--port` token matching, PID-file race protection, shared HTTP health pooling, pure-Rust `PATH` lookup, `spawn_blocking` isolation, strict `:variant` model matching, and fast failure when Kapitsa exits during startup.
+- **Telemetry & UI polish** — Measured wall-clock `eos_to_final_ms` in Local Mode for accurate cold-start timelines, updated the **Kapitsa Model** submenu in-place while open, cancelled in-flight dictations on engine switch, and deduplicated native `NSTextView` alert dialogs.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
