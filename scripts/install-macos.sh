@@ -5,15 +5,11 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Vibo"
 BUNDLE_ID="io.github.tharunreddy.vibo"
 INSTALL_PATH="/Applications/${APP_NAME}.app"
-RESET_PERMISSIONS=true
 
-for arg in "$@"; do
-    case "$arg" in
-        --reset-permissions) RESET_PERMISSIONS=true ;;
-        --keep-permissions) RESET_PERMISSIONS=false ;;
-        *) echo "Unknown argument: $arg"; exit 1 ;;
-    esac
-done
+if [[ $# -gt 0 ]]; then
+    echo "Unknown argument: $1"
+    exit 1
+fi
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
@@ -135,10 +131,8 @@ if [[ -d "$INSTALL_PATH" ]]; then
 fi
 mv "$STAGE_APP" "$INSTALL_PATH"
 
-if [[ "$RESET_PERMISSIONS" == "true" ]]; then
-    echo "==> Resetting macOS TCC permissions for ${BUNDLE_ID}..."
-    tccutil reset All "$BUNDLE_ID" 2>/dev/null || true
-fi
+echo "==> Resetting macOS TCC permissions for ${BUNDLE_ID}..."
+tccutil reset All "$BUNDLE_ID" 2>/dev/null || true
 
 echo "==> Installed to ${INSTALL_PATH} ($(du -sh "$INSTALL_PATH" | awk '{print $1}'))"
 echo "==> Launching ${APP_NAME}..."

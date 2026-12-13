@@ -78,12 +78,6 @@ cd Vibo
 
 The install script builds the release binary, generates the `Vibo.icns` app icon, assembles `/Applications/Vibo.app`, ad-hoc signs it with `macos/Entitlements.plist`, resets TCC permissions so macOS prompts cleanly for the new signature, and launches Vibo.
 
-When rebuilding after code changes without wanting to re-grant macOS permissions:
-
-```bash
-./scripts/install-macos.sh --keep-permissions
-```
-
 ### 2. Configure API Key & Permissions
 
 1. Click the **Vibo** icon in the macOS menu bar and select **Set Gemini API Key…** (Vibo immediately verifies the key and displays the connection RTT). If you don't have a key yet, see the [official Gemini API key documentation](https://aistudio.google.com/docs/api-key).
