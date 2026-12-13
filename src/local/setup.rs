@@ -343,7 +343,7 @@ fn run_setup_pipeline(
         step_index += 1;
         mgr.set_progress(
             run_id,
-            format!("({step_index}/{total_steps}) Downloading Cohere Metal weights (~871 MB)…"),
+            format!("({step_index}/{total_steps}) Downloading Cohere Metal weights (~550 MB)…"),
             on_event,
         );
         export_cohere_metal_weights(&model_dir, &log_path, cancel, active_pid)?;
@@ -562,6 +562,13 @@ fn export_cohere_metal_weights(
     let mut export_cmd = Command::new(&venv_python);
     export_cmd
         .arg(repo_dir.join("tools/export.py"))
+        .args([
+            "--encoder-quant",
+            "q8",
+            "--decoder-quant",
+            "q8",
+            "--skip-alignment",
+        ])
         .arg("--out")
         .arg(staging.path());
     run_cancellable_command(

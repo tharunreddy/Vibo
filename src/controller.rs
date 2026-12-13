@@ -707,7 +707,7 @@ impl AppController {
                 let _ = sess.feed_pcm(frame);
             }
         });
-        let on_levels = Arc::new(|levels: Vec<f32>| {
+        let on_levels = Arc::new(|levels| {
             overlay::update_levels(levels);
         });
         let sound_enabled = s.sound_feedback;
@@ -718,84 +718,8 @@ impl AppController {
             sound::play_chime(sound_enabled, sound_theme, sound_vol, ChimeKind::Start);
         });
 
-        let capture = match ActiveCapture::start(
-            s.microphone.as_deref(),
-            started_at,
-            on_audio,
-            on_levels,
-            on_ready,
-        ) {
-            Ok(cap) => cap,
-            Err(err) => {
-                self.clear_starting_on_failure(run_seq);
-                tracing::error!(error = %err, "Failed to start microphone capture");
-                if let Some(sess) = asr_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    sess.cancel();
-                }
-                overlay::show_notice(
-                    "Microphone unavailable".into(),
-                    overlay::NoticeKind::Error,
-                    s.overlay_position,
-                );
-                return;
-            }
-        };
-
-        let mic_name = capture.device_name.clone();
-        let threshold = Duration::from_millis(s.hold_threshold_ms);
-        let mut should_stop_immediately = false;
-        let mut aborted_during_start = None;
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let starting = st.starting.take();
-            match starting {
-                Some(entry) if entry.run_seq == run_seq && !entry.cancelled => {
-                    st.recording = Some(ActiveSession {
-                        run_seq,
-                        started_at,
-                        capture,
-                        asr: asr_slot,
-                        provider_id,
-                        model,
-                        mode,
-                    });
-                    if let Some(released_at) = entry.released_at {
-                        match s.shortcut_activation {
-                            ShortcutActivation::PushToTalk => {
-                                st.press_started_at = None;
-                                should_stop_immediately = true;
-                            }
-                            ShortcutActivation::Toggle => {}
-                            ShortcutActivation::HoldOrToggle => {
-                                if let Some(pressed_at) = st.press_started_at.take() {
-                                    if released_at.saturating_duration_since(pressed_at)
-                                        >= threshold
-                                    {
-                                        should_stop_immediately = true;
-                                    } else {
-                                        st.toggled_on = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    st.toggled_on = false;
-                    st.press_started_at = None;
-                    aborted_during_start = Some((asr_slot, capture));
-                }
-            }
-        }
-
-        if let Some((asr_slot, capture)) = aborted_during_start {
-            if let Some(sess) = asr_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                sess.cancel();
-            }
-            drop(capture);
-            return;
-        }
-
+        // Show visual feedback, enable Escape cancel, and pre-snapshot any heavy clipboard item
+        // immediately so the user sees instant response while CoreAudio opens off the hotkey thread.
         if let Some(hk) = self
             .hotkeys
             .lock()
@@ -804,12 +728,115 @@ impl AppController {
         {
             hk.set_cancel_enabled(true);
         }
-        overlay::show_listening(mic_name, s.overlay_position);
-        self.refresh_tray();
-
-        if should_stop_immediately {
-            self.stop_and_transcribe();
+        let initial_mic_label = s
+            .microphone
+            .clone()
+            .unwrap_or_else(|| "Default Microphone".to_string());
+        overlay::show_listening(initial_mic_label.clone(), s.overlay_position);
+        tray::set_icon_state(tray::TrayIconState::Listening, None);
+        if s.preserve_clipboard {
+            paste::presnapshot_clipboard_async();
         }
+
+        let ctrl = Arc::clone(self);
+        self.rt.spawn_blocking(move || {
+            let capture = match ActiveCapture::start(
+                s.microphone.as_deref(),
+                started_at,
+                on_audio,
+                on_levels,
+                on_ready,
+            ) {
+                Ok(cap) => cap,
+                Err(err) => {
+                    ctrl.clear_starting_on_failure(run_seq);
+                    paste::clear_presnapshot();
+                    tracing::error!(error = %err, "Failed to start microphone capture");
+                    if let Some(sess) = asr_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        sess.cancel();
+                    }
+                    if let Some(hk) = ctrl
+                        .hotkeys
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                    {
+                        hk.set_cancel_enabled(false);
+                    }
+                    overlay::show_notice(
+                        "Microphone unavailable".into(),
+                        overlay::NoticeKind::Error,
+                        s.overlay_position,
+                    );
+                    tray::set_icon_state(tray::TrayIconState::Idle, None);
+                    return;
+                }
+            };
+
+            let mic_name = capture.device_name.clone();
+            let threshold = Duration::from_millis(s.hold_threshold_ms);
+            let mut should_stop_immediately = false;
+            let mut aborted_during_start = None;
+            {
+                let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                let starting = st.starting.take();
+                match starting {
+                    Some(entry) if entry.run_seq == run_seq && !entry.cancelled => {
+                        st.recording = Some(ActiveSession {
+                            run_seq,
+                            started_at,
+                            capture,
+                            asr: asr_slot,
+                            provider_id,
+                            model,
+                            mode,
+                        });
+                        if let Some(released_at) = entry.released_at {
+                            match s.shortcut_activation {
+                                ShortcutActivation::PushToTalk => {
+                                    st.press_started_at = None;
+                                    should_stop_immediately = true;
+                                }
+                                ShortcutActivation::Toggle => {}
+                                ShortcutActivation::HoldOrToggle => {
+                                    if let Some(pressed_at) = st.press_started_at.take() {
+                                        if released_at.saturating_duration_since(pressed_at)
+                                            >= threshold
+                                        {
+                                            should_stop_immediately = true;
+                                        } else {
+                                            st.toggled_on = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        st.toggled_on = false;
+                        st.press_started_at = None;
+                        aborted_during_start = Some((asr_slot, capture));
+                    }
+                }
+            }
+
+            if let Some((asr_slot, capture)) = aborted_during_start {
+                if let Some(sess) = asr_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    sess.cancel();
+                }
+                drop(capture);
+                paste::clear_presnapshot();
+                return;
+            }
+
+            if mic_name != initial_mic_label {
+                overlay::update_mic_name(mic_name);
+            }
+
+            if should_stop_immediately {
+                ctrl.stop_and_transcribe();
+            }
+        });
     }
 
     fn stop_and_transcribe(self: &Arc<Self>) {
@@ -834,11 +861,6 @@ impl AppController {
         active.capture.signal_stop();
 
         let s = self.settings_snapshot();
-        if s.preserve_clipboard {
-            // Materialize any heavy clipboard item (e.g. PNG/TIFF/lazy promise) while Gemini
-            // finalizes (~300 ms), avoiding 100+ ms paste tail spikes.
-            paste::presnapshot_clipboard_async();
-        }
         // Enqueue UI/chime updates before spawning the async finish task so main-queue
         // ordering (Polishing -> Idle/hide) is always deterministic even on empty audio.
         sound::play_chime(
@@ -848,7 +870,7 @@ impl AppController {
             ChimeKind::Stop,
         );
         overlay::show_polishing();
-        self.refresh_tray();
+        tray::set_icon_state(tray::TrayIconState::Polishing, None);
 
         let ctrl = Arc::clone(self);
         let span = tracing::info_span!(
@@ -890,6 +912,7 @@ impl AppController {
                     if let Some(sess) = session {
                         sess.cancel();
                     }
+                    paste::clear_presnapshot();
                     return;
                 }
 
@@ -897,6 +920,7 @@ impl AppController {
                     if let Some(sess) = session {
                         sess.cancel();
                     }
+                    paste::clear_presnapshot();
                     if !ctrl.finish_polishing_state(active.run_seq) {
                         return;
                     }
@@ -909,7 +933,7 @@ impl AppController {
                     );
                     record.log_and_persist();
                     ctrl.warm_asr();
-                    ctrl.refresh_tray();
+                    tray::set_icon_state(tray::TrayIconState::Idle, None);
                     return;
                 }
 
@@ -917,6 +941,7 @@ impl AppController {
                     if let Some(sess) = session {
                         sess.cancel();
                     }
+                    paste::clear_presnapshot();
                     if !ctrl.finish_polishing_state(active.run_seq) {
                         return;
                     }
@@ -933,18 +958,19 @@ impl AppController {
                     }
                     record.log_and_persist();
                     ctrl.warm_asr();
-                    ctrl.refresh_tray();
+                    tray::set_icon_state(tray::TrayIconState::Idle, None);
                     return;
                 }
 
                 let Some(sess) = session else {
+                    paste::clear_presnapshot();
                     if !ctrl.finish_polishing_state(active.run_seq) {
                         return;
                     }
                     record.outcome = DictationOutcome::Cancelled;
                     overlay::hide();
                     record.log_and_persist();
-                    ctrl.refresh_tray();
+                    tray::set_icon_state(tray::TrayIconState::Idle, None);
                     return;
                 };
 
@@ -952,18 +978,21 @@ impl AppController {
                 // Check if the user cancelled while polishing (guarded by `run_seq` so a stale
                 // task can never interfere with a newer dictation).
                 if !ctrl.is_polishing_run(active.run_seq) {
+                    paste::clear_presnapshot();
                     record.outcome = DictationOutcome::Cancelled;
                     record.log_and_persist();
                     ctrl.warm_asr();
-                    ctrl.refresh_tray();
+                    tray::set_icon_state(tray::TrayIconState::Idle, None);
                     return;
                 }
 
+                let mut has_last_transcript = None;
                 match asr_outcome {
                     Ok(res) => {
                         record.apply_asr_timings(&res.timings);
                         let final_text = res.text.trim().to_string();
                         if final_text.is_empty() {
+                            paste::clear_presnapshot();
                             if !ctrl.finish_polishing_state(active.run_seq) {
                                 return;
                             }
@@ -975,17 +1004,15 @@ impl AppController {
                                 let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
                                 st.last_transcript = Some(final_text.clone());
                             }
+                            has_last_transcript = Some(true);
                             let paste_start = Instant::now();
                             let mut paste_text = final_text;
                             if s.append_trailing_space {
                                 paste_text.push(' ');
                             }
                             let preserve = s.preserve_clipboard;
-                            let paste_res = tokio::task::spawn_blocking(move || {
-                                paste::paste_at_cursor(&paste_text, preserve)
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("Paste task failed: {e}")));
+                            let paste_res =
+                                paste::paste_at_cursor_async(paste_text, preserve).await;
 
                             let paste_ms = telemetry::ms(paste_start.elapsed());
                             let total_ms = telemetry::ms(stop_requested_at.elapsed());
@@ -1016,6 +1043,7 @@ impl AppController {
                         }
                     }
                     Err(err) => {
+                        paste::clear_presnapshot();
                         if !ctrl.finish_polishing_state(active.run_seq) {
                             return;
                         }
@@ -1037,7 +1065,7 @@ impl AppController {
                 record.log_and_persist();
                 // Pre-warm next standby socket right after finishing so next dictation is instant.
                 ctrl.warm_asr();
-                ctrl.refresh_tray();
+                tray::set_icon_state(tray::TrayIconState::Idle, has_last_transcript);
             }
             .instrument(span),
         );
@@ -1091,7 +1119,7 @@ impl AppController {
     }
 
     fn abort_failed_recording(&self, run_seq: u64) {
-        let active = {
+        let (aborted_starting, active) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(starting) = st.starting.as_mut()
                 && starting.run_seq == run_seq
@@ -1099,20 +1127,23 @@ impl AppController {
                 starting.cancelled = true;
                 st.toggled_on = false;
                 st.press_started_at = None;
-                None
+                (true, None)
             } else if st.recording.as_ref().is_some_and(|r| r.run_seq == run_seq) {
                 st.toggled_on = false;
                 st.press_started_at = None;
-                st.recording.take()
+                (false, st.recording.take())
             } else {
-                None
+                (false, None)
             }
         };
-        if let Some(active) = active {
-            if let Some(sess) = active.asr.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                sess.cancel();
+        if aborted_starting || active.is_some() {
+            paste::clear_presnapshot();
+            if let Some(active) = active {
+                if let Some(sess) = active.asr.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    sess.cancel();
+                }
+                drop(active.capture);
             }
-            drop(active.capture);
             if let Some(hk) = self
                 .hotkeys
                 .lock()
@@ -1121,7 +1152,7 @@ impl AppController {
             {
                 hk.set_cancel_enabled(false);
             }
-            self.refresh_tray();
+            tray::set_icon_state(tray::TrayIconState::Idle, None);
         }
     }
 
@@ -1145,6 +1176,7 @@ impl AppController {
         if !cancelled_starting && active.is_none() && polishing.is_none() {
             return;
         }
+        paste::clear_presnapshot();
         if let Some(active) = active {
             if let Some(sess) = active.asr.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 sess.cancel();
@@ -1170,7 +1202,7 @@ impl AppController {
         if rewarm {
             self.warm_asr();
         }
-        self.refresh_tray();
+        tray::set_icon_state(tray::TrayIconState::Idle, None);
     }
 
     pub fn handle_tray_action(self: &Arc<Self>, action: tray::TrayAction) {

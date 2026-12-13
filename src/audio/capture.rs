@@ -9,51 +9,69 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-static PENDING_STREAM_DROP: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+enum TeardownCmd {
+    DropStream(Stream),
+    Sync(mpsc::SyncSender<()>),
+}
+
+static TEARDOWN_PENDING: AtomicBool = AtomicBool::new(false);
+static TEARDOWN_TX: OnceLock<mpsc::Sender<TeardownCmd>> = OnceLock::new();
+
+fn teardown_tx() -> &'static mpsc::Sender<TeardownCmd> {
+    TEARDOWN_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<TeardownCmd>();
+        let _ = thread::Builder::new()
+            .name("vibo-audio-teardown".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        TeardownCmd::DropStream(stream) => {
+                            drop(stream);
+                            TEARDOWN_PENDING.store(false, Ordering::Release);
+                        }
+                        TeardownCmd::Sync(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
 
 fn join_pending_stream_drop() {
-    let pending = PENDING_STREAM_DROP
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(handle) = pending {
-        let _ = handle.join();
+    if !TEARDOWN_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    if teardown_tx().send(TeardownCmd::Sync(ack_tx)).is_ok() {
+        let _ = ack_rx.recv();
     }
 }
 
 fn detach_stream_drop(stream: Stream) {
-    let prev = PENDING_STREAM_DROP
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    let handle = thread::Builder::new()
-        .name("vibo-audio-teardown".into())
-        .spawn(move || {
-            if let Some(prev) = prev {
-                let _ = prev.join();
-            }
+    TEARDOWN_PENDING.store(true, Ordering::Release);
+    if let Err(err) = teardown_tx().send(TeardownCmd::DropStream(stream)) {
+        // Fallback if the persistent worker ever failed to spawn.
+        if let TeardownCmd::DropStream(stream) = err.0 {
             drop(stream);
-        })
-        .ok();
-    if let Some(handle) = handle {
-        *PENDING_STREAM_DROP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+        TEARDOWN_PENDING.store(false, Ordering::Release);
     }
 }
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 const RESAMPLER_CHUNK_FRAMES: usize = 512;
-const VISUALIZER_WINDOW: usize = 512;
 pub const VISUALIZER_BUCKETS: usize = 9;
-const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(33); // ~30 Hz
+/// 30 ms < 32 ms (512 samples at 16 kHz) so every FFT window is emitted (~31 Hz) with zero drops.
+const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(30);
 
 pub type AudioCallback = Arc<dyn Fn(&[f32]) + Send + Sync + 'static>;
-pub type LevelCallback = Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>;
+pub type LevelCallback = Arc<dyn Fn([f32; VISUALIZER_BUCKETS]) + Send + Sync + 'static>;
 pub type ReadyCallback = Arc<dyn Fn(Duration) + Send + Sync + 'static>;
 
 /// Enumerates currently connected macOS audio input devices by display name.
@@ -451,13 +469,7 @@ fn run_consumer(
         }
     };
 
-    let mut visualizer = AudioVisualiser::new(
-        TARGET_SAMPLE_RATE,
-        VISUALIZER_WINDOW,
-        VISUALIZER_BUCKETS,
-        400.0,
-        4000.0,
-    );
+    let mut visualizer = AudioVisualiser::new(TARGET_SAMPLE_RATE, 400.0, 4000.0);
     let mut raw_buf = Vec::with_capacity(2048);
     let mut out_16k = Vec::with_capacity(2048);
     let mut saw_any_audio = false;
@@ -503,7 +515,9 @@ fn run_consumer(
         } else if stop_flag.load(Ordering::Acquire) {
             break;
         } else {
-            thread::park_timeout(Duration::from_millis(5));
+            // CoreAudio delivers input buffers at ~10.7 ms; matching that cadence halves
+            // wakeups while `signal_stop()` still unparks immediately on hotkey release.
+            thread::park_timeout(Duration::from_millis(10));
         }
     }
 

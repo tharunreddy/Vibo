@@ -2,6 +2,16 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.2.0] - 2026-12-13
+
+### Performance & Efficiency
+
+- **Local Mode critical-path IPC & health-check elimination** — Removed the serial `GET /v1/models` health round-trip between Cohere Metal ASR and Kapitsa post-processing (verifying managed Kapitsa asynchronously during recording and only running `ensure_ready()` lazily on transport errors), moved default HTTP headers onto the pooled `reqwest::Client`, cached the loaded Cohere model directory to skip redundant per-run `stat()` syscalls, enlarged PCM pipe writes to 64 KiB chunks, rewrote `vibo-cohere-helper`'s `StdinReader` to read raw `f32` PCM directly into an uninitialized `[Float]` buffer (zero intermediate `Data` copies or zero-fill), and relaxed GPU `keepWarm` cadence from 200 ms to 500 ms to cut recording GPU power and actor contention.
+- **Tuned Kapitsa sidecar footprint & `--profile fast`** — Updated Vibo-managed Kapitsa launch args to pass `--slots 1 --context 8192 --profile fast`, saving ~1.29 GB of unified memory (23.16 GB → 21.87 GB on M3 Max) and cutting warm prefill latency roughly in half (87 ms → 41–44 ms; median LLM latency ~118 ms → ~96 ms in A/B benchmarks).
+- **Pre-quantized zero-copy Cohere Metal export** — Updated automatic Local Mode provisioning (`src/local/setup.rs`) and `scripts/setup-cohere-metal-model.sh` to export Cohere Transcribe 2.0 Nano with `--encoder-quant q8 --decoder-quant q8 --skip-alignment`, halving encoder/decoder GPU memory footprint, eliminating runtime int8 repacking at load, and omitting unused word-timestamp alignment heads (fully backwards-compatible with existing fp16 bundles).
+- **Faster Cloud Mode flushing & sleep-aware standby pool** — Batched trailing coalesced PCM audio + `activityEnd` into a single `SinkExt::feed`/`flush` TLS write (skipping pacer wait on finish), replaced per-frame `serde_json::Value` trees with direct pre-sized JSON/base64 string serialization and static control strings, replenished standby sockets immediately on claim for back-to-back dictations, and added `NSWorkspace` system/display sleep observers to pause standby socket rotation while asleep.
+- **Audio, visualizer, UI & clipboard pipeline efficiency** — Fixed the 32 ms FFT window vs. 33 ms emit-interval mismatch so all 512-sample FFT windows emit smoothly (~31 Hz instead of discarding ~50%), switched `AudioVisualiser` to `norm_sqr()`, cached FFT plans/Hann windows, stack-allocated `[f32; 9]` levels, matched consumer `park_timeout` to CoreAudio's 10 ms cadence, and replaced per-dictation teardown threads with a persistent worker. Offloaded CoreAudio stream open off `vibo-hotkeys` for instant overlay display, cached `NSColor`/`NSGradient` objects in overlay views and `NSImage` status icons in the tray, deferred `NSMenu` rebuilds to `menuWillOpen:`, moved clipboard pre-snapshotting to dictation start (clearing `PRE_SNAPSHOT` on empty/silent/cancelled/failed runs to prevent retaining up to 64 MiB), and replaced per-paste OS waiter threads + `spawn_blocking` with async `oneshot` + `tokio::sync::Notify` + GCD timers.
+
 ## [1.1.0] - 2026-12-13
 
 ### Changed

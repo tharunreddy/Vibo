@@ -73,7 +73,7 @@ This builds the Rust release binary (and on Apple Silicon, the bundled `vibo-coh
 #### Option B: Local Mode (Requires Apple Silicon + Preferably 48 GB+ RAM)
 1. Click the **Vibo** icon in the menu bar and select **Engine → Local — Cohere Metal + Kapitsa**.
 2. On first use, Vibo automatically handles the entire setup in the background (progress is shown in the menu bar, and switching back to Cloud Mode cancels it cleanly):
-   - Exports **Cohere Transcribe 2.0 Nano** Metal weights (~871 MB to `~/.cache/cohere-metal/nano`) from the pinned `cohere-metal` revision.
+   - Exports **Cohere Transcribe 2.0 Nano** Metal weights (~550 MB pre-quantized `q8`/`q8` to `~/.cache/cohere-metal/nano`) from the pinned `cohere-metal` revision.
    - Installs **Kapitsa** via Homebrew (`brew install nace-ai/tap/kapitsa`) if not already installed.
    - Downloads the default post-processing model (`qwen3.6-35b-a3b`) if not already present.
    - Reuses an already-running Kapitsa server on port `13122` when compatible, or manages its own sidecar with clean teardown on mode switch or quit.

@@ -3,16 +3,17 @@
 
 use crate::paste::input::{HeldPasteChord, press_paste_chord, release_paste_chord};
 use crate::paste::{CHORD_HOLD_MS, TxState, WaitDecision, evaluate};
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
 use objc2_foundation::{NSArray, NSData, NSInteger, NSObject, NSString};
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio::sync::{Notify, oneshot};
 
 /// Cap total clipboard snapshot bytes (64 MiB) so unusually large binary items never stall paste.
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
@@ -26,6 +27,7 @@ const CONCEALMENT_TYPES: [&str; 3] = [
 
 struct ProviderIvars {
     state: Arc<Mutex<TxState>>,
+    notify: Arc<Notify>,
     text: String,
 }
 
@@ -51,20 +53,29 @@ define_class!(
                 NSString::from_str("")
             };
             let _ = pasteboard.setString_forType(&payload, data_type);
+            if is_text {
+                ivars.notify.notify_one();
+            }
         }
 
         #[unsafe(method(pasteboardChangedOwner:))]
         fn pasteboard_changed_owner(&self, _pasteboard: &NSPasteboard) {
-            if let Ok(mut state) = self.ivars().state.lock() {
+            let ivars = self.ivars();
+            if let Ok(mut state) = ivars.state.lock() {
                 state.ownership_lost = true;
             }
+            ivars.notify.notify_one();
         }
     }
 );
 
 impl ViboPasteProvider {
-    fn new(state: Arc<Mutex<TxState>>, text: String) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(ProviderIvars { state, text });
+    fn new(state: Arc<Mutex<TxState>>, notify: Arc<Notify>, text: String) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(ProviderIvars {
+            state,
+            notify,
+            text,
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -149,6 +160,7 @@ fn restore_clipboard(saved: &SavedClipboard) {
 
 struct MacPending {
     state: Arc<Mutex<TxState>>,
+    notify: Arc<Notify>,
     saved: SavedClipboard,
     change_count: NSInteger,
     preserve_clipboard: bool,
@@ -169,7 +181,15 @@ struct PreSnapshot {
 
 static PENDING: Mutex<Option<Arc<Mutex<MacPending>>>> = Mutex::new(None);
 static PRE_SNAPSHOT: Mutex<Option<PreSnapshot>> = Mutex::new(None);
-static PASTE_LOCK: Mutex<()> = Mutex::new(());
+static ASYNC_PASTE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn async_paste_lock() -> &'static tokio::sync::Mutex<()> {
+    ASYNC_PASTE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+pub fn clear_presnapshot() {
+    *PRE_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 pub fn presnapshot_clipboard_async() {
     DispatchQueue::main().exec_async(|| {
@@ -230,6 +250,7 @@ fn settle_on_main(pending: &Arc<Mutex<MacPending>>) {
     }
 
     ACTIVE_PROVIDER.with(|slot| *slot.borrow_mut() = None);
+    p.notify.notify_one();
 }
 
 fn flush_pending_on_main() {
@@ -239,25 +260,78 @@ fn flush_pending_on_main() {
     }
 }
 
-fn spawn_waiter(pending: Arc<Mutex<MacPending>>) {
-    thread::spawn(move || {
-        let chord_held = pending.lock().is_ok_and(|p| p.held_chord.is_some());
-        if chord_held {
-            thread::sleep(Duration::from_millis(CHORD_HOLD_MS));
-            let pending_for_release = Arc::clone(&pending);
-            DispatchQueue::main().exec_async(move || {
-                let held = pending_for_release
-                    .lock()
-                    .ok()
-                    .and_then(|mut p| p.held_chord.take());
-                if let Some(held) = held {
-                    release_paste_chord(held);
-                }
-            });
+fn schedule_chord_release(pending: Arc<Mutex<MacPending>>) {
+    let release = move || {
+        let held = pending.lock().ok().and_then(|mut p| p.held_chord.take());
+        if let Some(held) = held {
+            release_paste_chord(held);
         }
+    };
+    if let Ok(when) = DispatchTime::try_from(Duration::from_millis(CHORD_HOLD_MS)) {
+        let _ = DispatchQueue::main().after(when, release);
+    } else {
+        release();
+    }
+}
 
+fn finish_pending_on_main(pending: Arc<Mutex<MacPending>>) {
+    DispatchQueue::main().exec_async(move || {
+        settle_on_main(&pending);
+        if let Ok(mut slot) = PENDING.lock() {
+            let is_us = slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &pending));
+            if is_us {
+                *slot = None;
+            }
+        }
+    });
+}
+
+fn spawn_waiter(pending: Arc<Mutex<MacPending>>, rt_handle: Option<tokio::runtime::Handle>) {
+    let chord_held = pending.lock().is_ok_and(|p| p.held_chord.is_some());
+    if chord_held {
+        schedule_chord_release(Arc::clone(&pending));
+    }
+
+    if let Some(handle) = rt_handle {
+        handle.spawn(async move {
+            let notify = {
+                let Ok(p) = pending.lock() else { return };
+                Arc::clone(&p.notify)
+            };
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let decision = {
+                    let Ok(p) = pending.lock() else { return };
+                    if p.settled {
+                        return;
+                    }
+                    let Ok(st) = p.state.lock() else { return };
+                    evaluate(&st, Instant::now())
+                };
+                match decision {
+                    WaitDecision::Finish => break,
+                    WaitDecision::WaitUntil(deadline) => {
+                        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(tokio_deadline) => {}
+                            _ = &mut notified => {}
+                        }
+                    }
+                }
+            }
+            finish_pending_on_main(pending);
+        });
+        return;
+    }
+
+    // Fallback when invoked outside a Tokio runtime (e.g. synchronous unit tests).
+    thread::spawn(move || {
         loop {
-            thread::sleep(Duration::from_millis(15));
             let decision = {
                 let Ok(p) = pending.lock() else { return };
                 if p.settled {
@@ -266,27 +340,25 @@ fn spawn_waiter(pending: Arc<Mutex<MacPending>>) {
                 let Ok(st) = p.state.lock() else { return };
                 evaluate(&st, Instant::now())
             };
-            if let WaitDecision::Finish = decision {
-                break;
-            }
-        }
-
-        let pending_for_finish = Arc::clone(&pending);
-        DispatchQueue::main().exec_async(move || {
-            settle_on_main(&pending_for_finish);
-            if let Ok(mut slot) = PENDING.lock() {
-                let is_us = slot
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &pending_for_finish));
-                if is_us {
-                    *slot = None;
+            match decision {
+                WaitDecision::Finish => break,
+                WaitDecision::WaitUntil(deadline) => {
+                    let sleep_for = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50));
+                    thread::sleep(sleep_for.max(Duration::from_millis(1)));
                 }
             }
-        });
+        }
+        finish_pending_on_main(pending);
     });
 }
 
-fn run_on_main(text: &str, preserve_clipboard: bool) -> Result<(), String> {
+fn run_on_main(
+    text: &str,
+    preserve_clipboard: bool,
+    rt_handle: Option<tokio::runtime::Handle>,
+) -> Result<(), String> {
     flush_pending_on_main();
 
     let pasteboard = NSPasteboard::generalPasteboard();
@@ -301,12 +373,14 @@ fn run_on_main(text: &str, preserve_clipboard: bool) -> Result<(), String> {
             _ => snapshot_clipboard(),
         }
     } else {
-        *PRE_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        clear_presnapshot();
         SavedClipboard::default()
     };
 
     let state = Arc::new(Mutex::new(TxState::new()));
-    let provider = ViboPasteProvider::new(Arc::clone(&state), text.to_string());
+    let notify = Arc::new(Notify::new());
+    let provider =
+        ViboPasteProvider::new(Arc::clone(&state), Arc::clone(&notify), text.to_string());
 
     let mut types: Vec<Retained<NSString>> = Vec::with_capacity(1 + CONCEALMENT_TYPES.len());
     types.push(NSString::from_str("public.utf8-plain-text"));
@@ -345,6 +419,7 @@ fn run_on_main(text: &str, preserve_clipboard: bool) -> Result<(), String> {
     ACTIVE_PROVIDER.with(|slot| *slot.borrow_mut() = Some(provider));
     let pending = Arc::new(Mutex::new(MacPending {
         state,
+        notify,
         saved,
         change_count,
         preserve_clipboard,
@@ -353,22 +428,22 @@ fn run_on_main(text: &str, preserve_clipboard: bool) -> Result<(), String> {
         settled: false,
     }));
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&pending));
-    spawn_waiter(pending);
+    spawn_waiter(pending, rt_handle);
     Ok(())
 }
 
-pub fn paste_on_main_sync(text: &str, preserve_clipboard: bool) -> Result<(), String> {
-    let _guard = PASTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+pub async fn paste_on_main_async(text: String, preserve_clipboard: bool) -> Result<(), String> {
+    let _guard = async_paste_lock().lock().await;
+    let rt_handle = tokio::runtime::Handle::try_current().ok();
     if MainThreadMarker::new().is_some() {
-        return run_on_main(text, preserve_clipboard);
+        return run_on_main(&text, preserve_clipboard, rt_handle);
     }
-    let text = text.to_string();
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
-        let res = run_on_main(&text, preserve_clipboard);
+        let res = run_on_main(&text, preserve_clipboard, rt_handle);
         let _ = tx.send(res);
     });
-    rx.recv()
+    rx.await
         .map_err(|_| "Main thread dropped paste request".to_string())?
 }
 

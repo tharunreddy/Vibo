@@ -3,14 +3,24 @@ import Darwin
 import Foundation
 
 /// Buffered POSIX stdin reader that cleanly mixes newline-delimited JSON headers
-/// with exact-length raw binary PCM payloads on the same pipe without byte loss.
+/// with exact-length raw binary PCM payloads on the same pipe without byte loss
+/// or intermediate Data copies.
 final class StdinReader {
     private var buffer = Data()
+    private var offset = 0
     private var eof = false
     private var scratch = [UInt8](repeating: 0, count: 65_536)
 
+    private func compactIfEmpty() {
+        if offset >= buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            offset = 0
+        }
+    }
+
     private func fillOnce() -> Bool {
         if eof { return false }
+        compactIfEmpty()
         while true {
             let n = scratch.withUnsafeMutableBytes { ptr in
                 Darwin.read(STDIN_FILENO, ptr.baseAddress, ptr.count)
@@ -32,30 +42,73 @@ final class StdinReader {
 
     func readLineData() -> Data? {
         while true {
-            if let nlIndex = buffer.firstIndex(of: 0x0A) {
-                let line = buffer.subdata(in: 0..<nlIndex)
-                buffer.removeSubrange(0...nlIndex)
+            if offset < buffer.count, let nlIndex = buffer[offset..<buffer.count].firstIndex(of: 0x0A) {
+                let line = buffer.subdata(in: offset..<nlIndex)
+                offset = nlIndex + 1
+                compactIfEmpty()
                 return line
             }
             if !fillOnce() {
-                if buffer.isEmpty { return nil }
-                let rest = buffer
+                if offset >= buffer.count { return nil }
+                let rest = buffer.subdata(in: offset..<buffer.count)
                 buffer.removeAll(keepingCapacity: true)
+                offset = 0
                 return rest
             }
         }
     }
 
-    func readExact(_ count: Int) -> Data? {
-        if count == 0 { return Data() }
-        while buffer.count < count {
-            if !fillOnce() {
-                return nil
+    /// Reads `sampleCount` little-endian `Float` samples directly from `STDIN_FILENO` into
+    /// an uninitialized `[Float]` buffer (zero-fill avoided; no intermediate `Data` copies).
+    func readExactFloats(_ sampleCount: Int) -> [Float]? {
+        if sampleCount == 0 { return [] }
+        let byteCount = sampleCount * MemoryLayout<Float>.size
+        var ok = true
+        let samples = [Float](unsafeUninitializedCapacity: sampleCount) { dstBuf, initializedCount in
+            guard let rawBase = dstBuf.baseAddress else {
+                ok = false
+                initializedCount = 0
+                return
             }
+            let dstBytes = UnsafeMutableRawPointer(rawBase)
+            var filled = 0
+
+            let buffered = buffer.count - offset
+            if buffered > 0 {
+                let take = min(buffered, byteCount)
+                buffer.withUnsafeBytes { src in
+                    if let srcBase = src.baseAddress {
+                        memcpy(dstBytes, srcBase.advanced(by: offset), take)
+                    }
+                }
+                offset += take
+                filled += take
+                compactIfEmpty()
+            }
+
+            while filled < byteCount {
+                if eof {
+                    ok = false
+                    break
+                }
+                let n = Darwin.read(STDIN_FILENO, dstBytes.advanced(by: filled), byteCount - filled)
+                if n > 0 {
+                    filled += n
+                } else if n == 0 {
+                    eof = true
+                    ok = false
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    eof = true
+                    ok = false
+                    break
+                }
+            }
+            initializedCount = ok ? sampleCount : 0
         }
-        let chunk = buffer.subdata(in: 0..<count)
-        buffer.removeSubrange(0..<count)
-        return chunk
+        return ok ? samples : nil
     }
 }
 
@@ -189,14 +242,6 @@ private func resolveFolder(_ raw: String?) -> URL {
     return Model.defaultFolder
 }
 
-private func decodeFloats(_ data: Data, sampleCount: Int) -> [Float] {
-    var samples = [Float](repeating: 0, count: sampleCount)
-    _ = samples.withUnsafeMutableBytes { dst in
-        data.copyBytes(to: dst, count: sampleCount * MemoryLayout<Float>.size)
-    }
-    return samples
-}
-
 @main
 struct HelperMain {
     static func main() async {
@@ -270,7 +315,7 @@ struct HelperMain {
 
             case "keep_warm_start":
                 if let existing = transcriber, await existing.isLoaded {
-                    await existing.startKeepingWarm(interval: .milliseconds(200))
+                    await existing.startKeepingWarm(interval: .milliseconds(500))
                 }
                 writeResponse(.ok())
 
@@ -294,7 +339,7 @@ struct HelperMain {
                     logStderr("sample count overflow \(sampleCount); exiting to preserve framing")
                     break readLoop
                 }
-                guard let pcmData = reader.readExact(byteCount) else {
+                guard let audio = reader.readExactFloats(sampleCount) else {
                     logStderr("EOF while reading \(byteCount) PCM bytes; exiting")
                     break readLoop
                 }
@@ -335,7 +380,6 @@ struct HelperMain {
                 }
                 await active.stopKeepingWarm()
 
-                let audio = decodeFloats(pcmData, sampleCount: sampleCount)
                 let engineMode: Engine.Mode = (req.mode?.lowercased() == "verbatim") ? .verbatim : .clean
                 let language = (req.language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
                     .flatMap { $0.isEmpty ? nil : $0 } ?? "en"

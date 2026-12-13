@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-time export of Cohere Transcribe 2.0 Nano for BradleyFarquharson/cohere-metal.
-# Writes weights.bin, index.json, vocab.json, and alignment.json (~871 MB) into
+# One-time export of Cohere Transcribe 2.0 Nano (pre-quantized q8 encoder + q8 decoder,
+# without unused word-timestamp alignment heads) for BradleyFarquharson/cohere-metal.
+# Writes weights.bin, index.json, and vocab.json (~550 MB) into
 # ~/.cache/cohere-metal/nano (or $COHERE_METAL_DIR if set).
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -94,7 +95,8 @@ echo "==> Exporting Cohere Transcribe 2.0 Nano to $OUT_DIR..."
 mkdir -p "$(dirname "$OUT_DIR")"
 STAGE_DIR="$(mktemp -d "$(dirname "$OUT_DIR")/.cohere-metal-staging.XXXXXX")"
 trap 'rm -rf "$WORK_DIR" "$STAGE_DIR"' EXIT
-"$WORK_DIR/venv/bin/python" "$WORK_DIR/cohere-metal/tools/export.py" --out "$STAGE_DIR"
+"$WORK_DIR/venv/bin/python" "$WORK_DIR/cohere-metal/tools/export.py" \
+    --encoder-quant q8 --decoder-quant q8 --skip-alignment --out "$STAGE_DIR"
 
 if [[ ! -f "$STAGE_DIR/weights.bin" || ! -f "$STAGE_DIR/index.json" || ! -f "$STAGE_DIR/vocab.json" ]]; then
     echo "Error: Cohere Metal export did not produce weights.bin/index.json/vocab.json"

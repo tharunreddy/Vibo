@@ -22,6 +22,22 @@ pub struct PostProcessResult {
     pub duration_ms: f64,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PostProcessError {
+    /// Failed to establish or complete the HTTP transport (e.g. Kapitsa not running yet).
+    Transport(String),
+    /// Server responded with an error, timed out, or returned an invalid/empty completion.
+    Other(String),
+}
+
+impl PostProcessError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Transport(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ChatMessage {
     role: &'static str,
@@ -131,7 +147,8 @@ impl HttpClientPair {
 fn shared_client(base_url: &str) -> Result<&'static reqwest::Client, String> {
     static CLIENTS: HttpClientPair = HttpClientPair::new();
     CLIENTS.get_or_build(base_url, |b| {
-        b.pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        b.default_headers(default_headers())
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .tcp_keepalive(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(10))
     })
@@ -164,12 +181,26 @@ pub fn strip_think_block(s: &str) -> &str {
 
 /// Sends `raw_transcript` wrapped in `<transcript>...</transcript>` to Kapitsa using
 /// `system_prompt` verbatim, returning the cleaned text and wall-clock latency in ms.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn post_process(
     base_url: &str,
     model: &str,
     system_prompt: &str,
     raw_transcript: &str,
 ) -> Result<PostProcessResult, String> {
+    post_process_checked(base_url, model, system_prompt, raw_transcript)
+        .await
+        .map_err(PostProcessError::into_message)
+}
+
+/// Variant of [`post_process`] that distinguishes connection/transport failures from
+/// HTTP/completion errors so Local Mode can lazily recover Kapitsa only when unreachable.
+pub(crate) async fn post_process_checked(
+    base_url: &str,
+    model: &str,
+    system_prompt: &str,
+    raw_transcript: &str,
+) -> Result<PostProcessResult, PostProcessError> {
     let trimmed_input = raw_transcript.trim();
     if trimmed_input.is_empty() {
         return Ok(PostProcessResult {
@@ -185,16 +216,18 @@ pub async fn post_process(
     )
     .await
     .map_err(|_| {
-        format!(
+        PostProcessError::Other(format!(
             "Kapitsa post-processing timed out after {}s",
             POST_PROCESS_TIMEOUT.as_secs()
-        )
+        ))
     })??;
 
     let without_invisible = strip_invisible_chars(&result);
     let cleaned = strip_think_block(&without_invisible).trim().to_string();
     if cleaned.is_empty() {
-        return Err("Kapitsa post-processing returned an empty response".to_string());
+        return Err(PostProcessError::Other(
+            "Kapitsa post-processing returned an empty response".to_string(),
+        ));
     }
 
     Ok(PostProcessResult {
@@ -208,11 +241,10 @@ async fn send_request(
     model: &str,
     system_prompt: &str,
     raw_transcript: &str,
-) -> Result<String, String> {
+) -> Result<String, PostProcessError> {
     let base = base_url.trim_end_matches('/');
     let url = format!("{base}/chat/completions");
-    let client = shared_client(base)?;
-    let headers = default_headers();
+    let client = shared_client(base).map_err(PostProcessError::Other)?;
 
     let key = endpoint_key(base, model);
     let mut request_body = ChatCompletionRequest {
@@ -233,11 +265,10 @@ async fn send_request(
 
     let mut response = client
         .post(&url)
-        .headers(headers.clone())
         .json(&request_body)
         .send()
         .await
-        .map_err(|e| format!("Kapitsa HTTP request failed: {e}"))?;
+        .map_err(|e| PostProcessError::Transport(format!("Kapitsa HTTP request failed: {e}")))?;
     let mut status = response.status();
 
     if !status.is_success()
@@ -253,11 +284,10 @@ async fn send_request(
         request_body.reasoning_effort = None;
         response = client
             .post(&url)
-            .headers(headers)
             .json(&request_body)
             .send()
             .await
-            .map_err(|e| format!("Kapitsa HTTP retry failed: {e}"))?;
+            .map_err(|e| PostProcessError::Transport(format!("Kapitsa HTTP retry failed: {e}")))?;
         status = response.status();
         if status.is_success() {
             remember_reasoning_rejection(key);
@@ -271,26 +301,30 @@ async fn send_request(
             .chars()
             .take(MAX_ERROR_BODY_CHARS)
             .collect();
-        return Err(format!("Kapitsa request failed ({status}): {truncated}"));
+        return Err(PostProcessError::Other(format!(
+            "Kapitsa request failed ({status}): {truncated}"
+        )));
     }
 
-    let completion: ChatCompletionResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse Kapitsa response JSON: {e}"))?;
+    let completion: ChatCompletionResponse = response.json().await.map_err(|e| {
+        PostProcessError::Other(format!("Failed to parse Kapitsa response JSON: {e}"))
+    })?;
 
     let Some(choice) = completion.choices.into_iter().next() else {
-        return Err("Kapitsa response contained no choices".to_string());
+        return Err(PostProcessError::Other(
+            "Kapitsa response contained no choices".to_string(),
+        ));
     };
 
     if choice.finish_reason.as_deref() == Some("length") {
-        return Err("Kapitsa response was truncated at output token limit".to_string());
+        return Err(PostProcessError::Other(
+            "Kapitsa response was truncated at output token limit".to_string(),
+        ));
     }
 
-    choice
-        .message
-        .content
-        .ok_or_else(|| "Kapitsa response choice contained no content".to_string())
+    choice.message.content.ok_or_else(|| {
+        PostProcessError::Other("Kapitsa response choice contained no content".to_string())
+    })
 }
 
 #[cfg(test)]

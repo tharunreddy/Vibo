@@ -131,23 +131,37 @@ define_class!(
     unsafe impl NSMenuDelegate for ViboMenuTarget {
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, menu: &NSMenu) {
-            TRAY.with(|slot| {
-                if let Some(inner) = slot.borrow().as_ref() {
-                    inner.menu_open.set(true);
+            let devices = capture::list_input_devices();
+            *self.ivars().mic_names.borrow_mut() = devices.clone();
+
+            let rebuilt = TRAY.with(|slot| {
+                let borrow = slot.borrow();
+                let Some(inner) = borrow.as_ref() else {
+                    return false;
+                };
+                inner.menu_open.set(true);
+                if inner.menu_dirty.replace(false)
+                    && let Some(mtm) = MainThreadMarker::new()
+                    && let Some(snapshot) = inner.latest_snapshot.borrow().as_ref()
+                {
+                    populate_menu_items(mtm, inner, menu, snapshot, &devices);
+                    return true;
                 }
+                false
             });
-            if let Some(item) = menu.itemWithTag(TAG_WORD_STATS) {
-                let label = telemetry::word_stats().menu_label();
-                item.setTitle(&NSString::from_str(&label));
-            }
-            if let Some(mic_root) = menu.itemWithTag(TAG_MIC_SUBMENU)
-                && let Some(mtm) = MainThreadMarker::new()
-            {
-                let devices = capture::list_input_devices();
-                *self.ivars().mic_names.borrow_mut() = devices.clone();
-                let selected = self.ivars().selected_mic.borrow().clone();
-                let mic_menu = build_mic_submenu(mtm, self, selected.as_deref(), &devices);
-                mic_root.setSubmenu(Some(&mic_menu));
+
+            if !rebuilt {
+                if let Some(item) = menu.itemWithTag(TAG_WORD_STATS) {
+                    let label = telemetry::word_stats().menu_label();
+                    item.setTitle(&NSString::from_str(&label));
+                }
+                if let Some(mic_root) = menu.itemWithTag(TAG_MIC_SUBMENU)
+                    && let Some(mtm) = MainThreadMarker::new()
+                {
+                    let selected = self.ivars().selected_mic.borrow().clone();
+                    let mic_menu = build_mic_submenu(mtm, self, selected.as_deref(), &devices);
+                    mic_root.setSubmenu(Some(&mic_menu));
+                }
             }
             if self.ivars().is_local_engine.get() {
                 (self.ivars().on_action)(TrayAction::RefreshKapitsaModels);
@@ -156,21 +170,11 @@ define_class!(
 
         #[unsafe(method(menuDidClose:))]
         fn menu_did_close(&self, _menu: &NSMenu) {
-            let deferred = TRAY.with(|slot| {
-                let borrow = slot.borrow();
-                let inner = borrow.as_ref()?;
-                inner.menu_open.set(false);
-                inner.deferred_snapshot.borrow_mut().take()
+            TRAY.with(|slot| {
+                if let Some(inner) = slot.borrow().as_ref() {
+                    inner.menu_open.set(false);
+                }
             });
-            if let Some(snapshot) = deferred
-                && let Some(mtm) = MainThreadMarker::new()
-            {
-                TRAY.with(|slot| {
-                    if let Some(inner) = slot.borrow().as_ref() {
-                        rebuild_menu(mtm, inner, &snapshot);
-                    }
-                });
-            }
         }
     }
 
@@ -256,11 +260,15 @@ impl ViboMenuTarget {
 
 struct TrayInner {
     status_item: Retained<NSStatusItem>,
+    _menu: Retained<NSMenu>,
     target: Retained<ViboMenuTarget>,
-    last_icon: Cell<Option<(TrayIconState, bool)>>,
+    icon_cache: [Retained<NSImage>; 4],
+    last_icon_idx: Cell<Option<usize>>,
+    last_warning: Cell<bool>,
     kapitsa_root: RefCell<Option<Retained<NSMenuItem>>>,
     menu_open: Cell<bool>,
-    deferred_snapshot: RefCell<Option<TraySnapshot>>,
+    menu_dirty: Cell<bool>,
+    latest_snapshot: RefCell<Option<TraySnapshot>>,
 }
 
 thread_local! {
@@ -526,18 +534,30 @@ fn build_status_icon(state: TrayIconState, warning: bool) -> Retained<NSImage> {
     img
 }
 
-fn set_status_icon(
+fn icon_cache_index(state: TrayIconState, warning: bool) -> usize {
+    match (state, warning) {
+        (TrayIconState::Idle, false) => 0,
+        (TrayIconState::Idle, true) => 1,
+        (TrayIconState::Listening, _) => 2,
+        (TrayIconState::Polishing, _) => 3,
+    }
+}
+
+fn apply_cached_status_icon(
     mtm: MainThreadMarker,
-    status_item: &NSStatusItem,
+    inner: &TrayInner,
     state: TrayIconState,
     warning: bool,
 ) {
-    let Some(button) = status_item.button(mtm) else {
+    let idx = icon_cache_index(state, warning);
+    if inner.last_icon_idx.get() == Some(idx) {
         return;
-    };
-    let img = build_status_icon(state, warning);
-    button.setImage(Some(&img));
-    button.setTitle(&NSString::from_str(""));
+    }
+    if let Some(button) = inner.status_item.button(mtm) {
+        button.setImage(Some(&inner.icon_cache[idx]));
+        button.setTitle(&NSString::from_str(""));
+        inner.last_icon_idx.set(Some(idx));
+    }
 }
 
 pub fn init_on_main(mtm: MainThreadMarker, on_action: Arc<dyn Fn(TrayAction) + Send + Sync>) {
@@ -548,14 +568,53 @@ pub fn init_on_main(mtm: MainThreadMarker, on_action: Arc<dyn Fn(TrayAction) + S
         let bar = NSStatusBar::systemStatusBar();
         let status_item = bar.statusItemWithLength(NSVariableStatusItemLength);
         let target = ViboMenuTarget::new(mtm, on_action);
-        set_status_icon(mtm, &status_item, TrayIconState::Idle, false);
-        *slot.borrow_mut() = Some(TrayInner {
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+        status_item.setMenu(Some(&menu));
+
+        let icon_cache = [
+            build_status_icon(TrayIconState::Idle, false),
+            build_status_icon(TrayIconState::Idle, true),
+            build_status_icon(TrayIconState::Listening, false),
+            build_status_icon(TrayIconState::Polishing, false),
+        ];
+
+        let inner = TrayInner {
             status_item,
+            _menu: menu,
             target,
-            last_icon: Cell::new(Some((TrayIconState::Idle, false))),
+            icon_cache,
+            last_icon_idx: Cell::new(None),
+            last_warning: Cell::new(false),
             kapitsa_root: RefCell::new(None),
             menu_open: Cell::new(false),
-            deferred_snapshot: RefCell::new(None),
+            menu_dirty: Cell::new(true),
+            latest_snapshot: RefCell::new(None),
+        };
+        apply_cached_status_icon(mtm, &inner, TrayIconState::Idle, false);
+        *slot.borrow_mut() = Some(inner);
+    });
+}
+
+/// Fast-path icon-only update for hot dictation state transitions (start / stop / finish).
+/// Swaps the pre-cached menu bar icon without rebuilding `NSMenu` or running permission/stat checks.
+pub fn set_icon_state(state: TrayIconState, has_last_transcript: Option<bool>) {
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        TRAY.with(|slot| {
+            let borrow = slot.borrow();
+            let Some(inner) = borrow.as_ref() else { return };
+            if let Some(snap) = inner.latest_snapshot.borrow_mut().as_mut() {
+                snap.icon_state = state;
+                if let Some(has_last) = has_last_transcript {
+                    snap.has_last_transcript = has_last;
+                }
+            }
+            inner.menu_dirty.set(true);
+            apply_cached_status_icon(mtm, inner, state, inner.last_warning.get());
         });
     });
 }
@@ -571,9 +630,17 @@ pub fn update_kapitsa_models(models: Vec<String>, active_model: String) {
             let borrow = slot.borrow();
             let Some(inner) = borrow.as_ref() else { return };
             *inner.target.ivars().kapitsa_models.borrow_mut() = models.clone();
-            if let Some(kap_root) = inner.kapitsa_root.borrow().as_ref() {
-                let kap_menu = build_kapitsa_submenu(mtm, &inner.target, &models, &active_model);
-                kap_root.setSubmenu(Some(&kap_menu));
+            if let Some(snap) = inner.latest_snapshot.borrow_mut().as_mut() {
+                snap.kapitsa_models = models.clone();
+            }
+            if inner.menu_open.get() {
+                if let Some(kap_root) = inner.kapitsa_root.borrow().as_ref() {
+                    let kap_menu =
+                        build_kapitsa_submenu(mtm, &inner.target, &models, &active_model);
+                    kap_root.setSubmenu(Some(&kap_menu));
+                }
+            } else {
+                inner.menu_dirty.set(true);
             }
         });
     });
@@ -587,40 +654,32 @@ pub fn update(snapshot: TraySnapshot) {
         TRAY.with(|slot| {
             let borrow = slot.borrow();
             let Some(inner) = borrow.as_ref() else { return };
-            if inner.menu_open.get() {
-                // Keep icon current immediately, but defer swapping the NSMenu until it closes
-                // so background refreshes never dismiss an open dropdown.
-                let warning = !snapshot.permissions_ok
-                    || snapshot.secure_input_warning
-                    || snapshot.api_key_missing
-                    || snapshot.local_warning.is_some()
-                    || snapshot.local_setup_status.failed_label().is_some();
-                let icon_key = (snapshot.icon_state, warning);
-                if inner.last_icon.get() != Some(icon_key) {
-                    set_status_icon(mtm, &inner.status_item, snapshot.icon_state, warning);
-                    inner.last_icon.set(Some(icon_key));
-                }
-                *inner.deferred_snapshot.borrow_mut() = Some(snapshot);
-                return;
-            }
-            rebuild_menu(mtm, inner, &snapshot);
+            let warning = !snapshot.permissions_ok
+                || snapshot.secure_input_warning
+                || snapshot.api_key_missing
+                || snapshot.local_warning.is_some()
+                || snapshot.local_setup_status.failed_label().is_some();
+            inner.last_warning.set(warning);
+            apply_cached_status_icon(mtm, inner, snapshot.icon_state, warning);
+            inner
+                .target
+                .ivars()
+                .is_local_engine
+                .set(snapshot.settings.engine == DictationEngine::Local);
+            *inner.latest_snapshot.borrow_mut() = Some(snapshot);
+            inner.menu_dirty.set(true);
         });
     });
 }
 
-fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
-    let warning = !snap.permissions_ok
-        || snap.secure_input_warning
-        || snap.api_key_missing
-        || snap.local_warning.is_some()
-        || snap.local_setup_status.failed_label().is_some();
-    let icon_key = (snap.icon_state, warning);
-    if inner.last_icon.get() != Some(icon_key) {
-        set_status_icon(mtm, &inner.status_item, snap.icon_state, warning);
-        inner.last_icon.set(Some(icon_key));
-    }
-
-    let menu = NSMenu::new(mtm);
+fn populate_menu_items(
+    mtm: MainThreadMarker,
+    inner: &TrayInner,
+    menu: &NSMenu,
+    snap: &TraySnapshot,
+    devices: &[String],
+) {
+    menu.removeAllItems();
     menu.setAutoenablesItems(false);
 
     let t = &inner.target;
@@ -628,7 +687,6 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
     t.ivars()
         .is_local_engine
         .set(s.engine == DictationEngine::Local);
-    menu.setDelegate(Some(ProtocolObject::from_ref(&**t)));
 
     let header_title = match s.engine {
         DictationEngine::Cloud => format!(
@@ -817,11 +875,9 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
         }
     }
 
-    // Microphone submenu (device list is refreshed lazily in menuWillOpen: to avoid
-    // synchronous CoreAudio HAL enumeration on every dictation state transition).
+    // Microphone submenu (populated lazily in menuWillOpen: from the live device list).
     *t.ivars().selected_mic.borrow_mut() = s.microphone.clone();
-    let cached_devices = t.ivars().mic_names.borrow().clone();
-    let mic_menu = build_mic_submenu(mtm, t, s.microphone.as_deref(), &cached_devices);
+    let mic_menu = build_mic_submenu(mtm, t, s.microphone.as_deref(), devices);
     let mic_root = make_header(
         mtm,
         &format!(
@@ -1041,8 +1097,6 @@ fn rebuild_menu(mtm: MainThreadMarker, inner: &TrayInner, snap: &TraySnapshot) {
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&make_item(mtm, "Quit Vibo", "q", TAG_QUIT, t, true, false));
-
-    inner.status_item.setMenu(Some(&menu));
 }
 
 /// Shows a native modal alert to enter/update the Gemini API key.

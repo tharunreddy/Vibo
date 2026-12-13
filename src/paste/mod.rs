@@ -61,8 +61,9 @@ impl TxState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitDecision {
-    KeepWaiting,
+    WaitUntil(Instant),
     Finish,
 }
 
@@ -70,29 +71,38 @@ pub(crate) fn evaluate(state: &TxState, now: Instant) -> WaitDecision {
     if state.ownership_lost || state.cancelled {
         return WaitDecision::Finish;
     }
-    if let Some(last) = state.last_receipt_after_injection()
-        && now.duration_since(last) >= QUIET_PERIOD
-    {
+    let hard_deadline = state.published_at + RESTORE_TIMEOUT;
+    if now >= hard_deadline {
         return WaitDecision::Finish;
     }
-    if now.duration_since(state.published_at) >= RESTORE_TIMEOUT {
-        return WaitDecision::Finish;
+    if let Some(last) = state.last_receipt_after_injection() {
+        let quiet_deadline = (last + QUIET_PERIOD).min(hard_deadline);
+        if now >= quiet_deadline {
+            return WaitDecision::Finish;
+        }
+        return WaitDecision::WaitUntil(quiet_deadline);
     }
-    WaitDecision::KeepWaiting
+    WaitDecision::WaitUntil(hard_deadline)
 }
 
 /// Pre-snapshots the current clipboard asynchronously on the macOS main thread so
 /// heavy clipboard items (e.g. PNG/TIFF screenshots or lazy promises) are materialized
-/// while waiting for ASR finalization rather than on the paste critical path.
+/// while recording/waiting rather than on the paste critical path.
 pub fn presnapshot_clipboard_async() {
     macos::presnapshot_clipboard_async();
 }
 
-/// Pastes `text` at the current cursor position on the macOS main thread.
-/// Must be called from any thread; dispatches to main queue and waits until the
-/// `Cmd+V` chord has been posted (clipboard restoration finishes asynchronously).
-pub fn paste_at_cursor(text: &str, preserve_clipboard: bool) -> Result<(), String> {
-    macos::paste_on_main_sync(text, preserve_clipboard)
+/// Releases any cached pre-snapshot (e.g. up to 64 MiB of clipboard data) when a
+/// dictation ends empty, silent, cancelled, or failed without pasting.
+pub fn clear_presnapshot() {
+    macos::clear_presnapshot();
+}
+
+/// Pastes `text` at the current cursor position on the macOS main thread without
+/// occupying a Tokio blocking thread. Resolves as soon as the `Cmd+V` chord is posted;
+/// clipboard restoration finishes asynchronously via event-driven receipt tracking.
+pub async fn paste_at_cursor_async(text: String, preserve_clipboard: bool) -> Result<(), String> {
+    macos::paste_on_main_async(text, preserve_clipboard).await
 }
 
 /// Copies `text` plainly to the general macOS pasteboard (for "Copy Last Transcript").
@@ -117,7 +127,7 @@ mod tests {
         s.receipts.push(Instant::now() - Duration::from_millis(50));
         assert!(matches!(
             evaluate(&s, Instant::now()),
-            WaitDecision::KeepWaiting
+            WaitDecision::WaitUntil(_)
         ));
 
         s.receipts.clear();
@@ -133,7 +143,7 @@ mod tests {
         assert!(!s.any_receipt_after_injection());
         assert!(matches!(
             evaluate(&s, Instant::now()),
-            WaitDecision::KeepWaiting
+            WaitDecision::WaitUntil(_)
         ));
     }
 }

@@ -110,6 +110,14 @@ fn main() {
         Arc::new(move |action| ctrl_tray.handle_tray_action(action)),
     );
 
+    macos::install_sleep_observer_on_main(
+        mtm,
+        Arc::new(|| {
+            tracing::debug!("System/display sleep detected; clearing Cloud standby pool");
+            asr::gemini_live::clear_standby();
+        }),
+    );
+
     ctrl.bootstrap();
 
     app.run();

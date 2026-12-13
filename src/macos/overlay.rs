@@ -80,8 +80,26 @@ fn waveform_bar_color(index: usize) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 0.98)
 }
 
+impl SurfaceAccent {
+    fn index(self) -> usize {
+        match self {
+            Self::WarmingUp => 0,
+            Self::Listening => 1,
+            Self::Polishing => 2,
+            Self::Error => 3,
+            Self::Warning => 4,
+        }
+    }
+}
+
 struct SurfaceIvars {
     accent: Cell<SurfaceAccent>,
+    bg_gradient: Option<Retained<NSGradient>>,
+    fallback_bg: Retained<NSColor>,
+    error_wash: Retained<NSColor>,
+    warning_wash: Retained<NSColor>,
+    inner_rims: [Retained<NSColor>; 5],
+    outer_rim: Retained<NSColor>,
 }
 
 define_class!(
@@ -96,38 +114,31 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
             let radius = corner_radius_for_height(bounds.size.height);
-            let accent = self.ivars().accent.get();
+            let ivars = self.ivars();
+            let accent = ivars.accent.get();
 
             // Deep high-opacity obsidian gradient so bright/colorful backgrounds never bleed
             // through and wash out the foreground elements.
             let fill_path =
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-            let top_bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.11, 0.16, 0.96);
-            let bottom_bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.04, 0.05, 0.09, 0.98);
-            if let Some(grad) = NSGradient::initWithStartingColor_endingColor(
-                NSGradient::alloc(),
-                &bottom_bg,
-                &top_bg,
-            ) {
+            if let Some(ref grad) = ivars.bg_gradient {
                 grad.drawInBezierPath_angle(&fill_path, 90.0);
             } else {
-                top_bg.setFill();
+                ivars.fallback_bg.setFill();
                 fill_path.fill();
             }
 
             // Subtle state-matched wash for errors/warnings so alerts are instantly scannable.
-            let wash = match accent {
+            match accent {
                 SurfaceAccent::Error => {
-                    Some(NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.24, 0.28, 0.12))
+                    ivars.error_wash.setFill();
+                    fill_path.fill();
                 }
                 SurfaceAccent::Warning => {
-                    Some(NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.72, 0.20, 0.10))
+                    ivars.warning_wash.setFill();
+                    fill_path.fill();
                 }
-                _ => None,
-            };
-            if let Some(wash_color) = wash {
-                wash_color.setFill();
-                fill_path.fill();
+                _ => {}
             }
 
             // Inner luminous accent rim so the pill stands out cleanly on dark backgrounds.
@@ -143,24 +154,7 @@ define_class!(
             let inner_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                 inner_rect, inner_r, inner_r,
             );
-            let inner_rim = match accent {
-                SurfaceAccent::WarmingUp => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.90, 1.0, 0.34)
-                }
-                SurfaceAccent::Listening => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.88, 1.0, 0.46)
-                }
-                SurfaceAccent::Polishing => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.68, 0.56, 1.0, 0.52)
-                }
-                SurfaceAccent::Error => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.46, 0.46, 0.68)
-                }
-                SurfaceAccent::Warning => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.80, 0.32, 0.62)
-                }
-            };
-            inner_rim.setStroke();
+            ivars.inner_rims[accent.index()].setStroke();
             inner_path.setLineWidth(1.25);
             inner_path.stroke();
 
@@ -177,7 +171,7 @@ define_class!(
             let outer_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                 outer_rect, outer_r, outer_r,
             );
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.78).setStroke();
+            ivars.outer_rim.setStroke();
             outer_path.setLineWidth(1.0);
             outer_path.stroke();
         }
@@ -186,8 +180,25 @@ define_class!(
 
 impl ViboOverlaySurfaceView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let top_bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.11, 0.16, 0.96);
+        let bottom_bg = NSColor::colorWithSRGBRed_green_blue_alpha(0.04, 0.05, 0.09, 0.98);
+        let bg_gradient =
+            NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &bottom_bg, &top_bg);
+        let inner_rims = [
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.84, 0.90, 1.0, 0.34),
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.88, 1.0, 0.46),
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.68, 0.56, 1.0, 0.52),
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.46, 0.46, 0.68),
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.80, 0.32, 0.62),
+        ];
         let this = mtm.alloc::<Self>().set_ivars(SurfaceIvars {
             accent: Cell::new(SurfaceAccent::WarmingUp),
+            bg_gradient,
+            fallback_bg: top_bg,
+            error_wash: NSColor::colorWithSRGBRed_green_blue_alpha(0.95, 0.24, 0.28, 0.12),
+            warning_wash: NSColor::colorWithSRGBRed_green_blue_alpha(0.98, 0.72, 0.20, 0.10),
+            inner_rims,
+            outer_rim: NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.78),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -201,6 +212,12 @@ impl ViboOverlaySurfaceView {
 struct WaveformIvars {
     levels: RefCell<[f32; WAVE_BARS]>,
     ready: Cell<bool>,
+    bar_colors: [Retained<NSColor>; WAVE_BARS],
+    standby_color: Retained<NSColor>,
+    ready_halo: Retained<NSColor>,
+    warm_halo: Retained<NSColor>,
+    ready_dot: Retained<NSColor>,
+    warm_dot: Retained<NSColor>,
 }
 
 define_class!(
@@ -214,20 +231,20 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
-            let levels = self.ivars().levels.borrow();
-            let ready = self.ivars().ready.get();
+            let ivars = self.ivars();
+            let levels = ivars.levels.borrow();
+            let ready = ivars.ready.get();
 
             // Glowing live recording status dot on the left.
             let dot_cx: CGFloat = 13.0;
             let dot_cy = bounds.size.height / 2.0;
 
             let halo_r: CGFloat = 6.5;
-            let halo_color = if ready {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.30, 0.35, 0.30)
+            if ready {
+                ivars.ready_halo.setFill();
             } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.78, 0.24, 0.28)
-            };
-            halo_color.setFill();
+                ivars.warm_halo.setFill();
+            }
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                 NSPoint::new(dot_cx - halo_r, dot_cy - halo_r),
                 NSSize::new(halo_r * 2.0, halo_r * 2.0),
@@ -235,12 +252,11 @@ define_class!(
             .fill();
 
             let dot_r: CGFloat = 4.25;
-            let dot_color = if ready {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.32, 0.36, 1.0)
+            if ready {
+                ivars.ready_dot.setFill();
             } else {
-                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.78, 0.24, 1.0)
-            };
-            dot_color.setFill();
+                ivars.warm_dot.setFill();
+            }
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                 NSPoint::new(dot_cx - dot_r, dot_cy - dot_r),
                 NSSize::new(dot_r * 2.0, dot_r * 2.0),
@@ -254,14 +270,12 @@ define_class!(
             let start_x = (bounds.size.width - total_w) / 2.0 + 4.0;
             let mid_y = bounds.size.height / 2.0;
 
-            let standby_color =
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.85, 0.98, 0.58);
-
+            if !ready {
+                ivars.standby_color.setFill();
+            }
             for (i, &val) in levels.iter().enumerate() {
                 if ready {
-                    waveform_bar_color(i).setFill();
-                } else {
-                    standby_color.setFill();
+                    ivars.bar_colors[i].setFill();
                 }
                 let h = if ready {
                     (4.5 + (val.clamp(0.0, 1.0) as CGFloat).powf(0.65) * 17.5).clamp(4.5, 22.0)
@@ -284,9 +298,16 @@ define_class!(
 
 impl ViboWaveformView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let bar_colors = std::array::from_fn(waveform_bar_color);
         let this = mtm.alloc::<Self>().set_ivars(WaveformIvars {
             levels: RefCell::new([0.0; WAVE_BARS]),
             ready: Cell::new(false),
+            bar_colors,
+            standby_color: NSColor::colorWithSRGBRed_green_blue_alpha(0.76, 0.85, 0.98, 0.58),
+            ready_halo: NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.30, 0.35, 0.30),
+            warm_halo: NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.78, 0.24, 0.28),
+            ready_dot: NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.32, 0.36, 1.0),
+            warm_dot: NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.78, 0.24, 1.0),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -678,6 +699,20 @@ pub fn show_listening(mic_name: String, position: OverlayPosition) {
     });
 }
 
+pub fn update_mic_name(mic_name: String) {
+    DispatchQueue::main().exec_async(move || {
+        OVERLAY.with(|slot| {
+            if let Some(inner) = slot.borrow().as_ref()
+                && inner.mode == OverlayMode::Listening
+            {
+                inner
+                    .mic_label
+                    .setStringValue(&NSString::from_str(&mic_name));
+            }
+        });
+    });
+}
+
 pub fn mark_capture_ready() {
     DispatchQueue::main().exec_async(|| {
         OVERLAY.with(|slot| {
@@ -691,7 +726,7 @@ pub fn mark_capture_ready() {
     });
 }
 
-pub fn update_levels(levels: Vec<f32>) {
+pub fn update_levels(levels: [f32; WAVE_BARS]) {
     DispatchQueue::main().exec_async(move || {
         OVERLAY.with(|slot| {
             if let Some(inner) = slot.borrow().as_ref()

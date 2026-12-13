@@ -94,6 +94,13 @@ enum StreamCommand {
     Finish(tokio::time::Instant),
 }
 
+enum PendingWrite {
+    Audio(Vec<u8>),
+    Finish(tokio::time::Instant),
+    /// Trailing coalesced audio + end-of-stream batched into a single WebSocket/TLS flush.
+    AudioAndFinish(Vec<u8>, tokio::time::Instant),
+}
+
 struct Pacer {
     start: tokio::time::Instant,
     sent: Duration,
@@ -614,10 +621,9 @@ async fn run_stream<P: WsProtocol>(
     let (mut write, mut read) = socket.split();
     let mut ended = false;
     let mut saw_speech = false;
-    let mut pending: Option<(StreamCommand, tokio::time::Instant)> = None;
+    let mut pending: Option<(PendingWrite, tokio::time::Instant)> = None;
     let mut coalesce_buf: Vec<u8> = Vec::new();
     let mut coalesce_deadline: Option<tokio::time::Instant> = None;
-    let mut finish_after_flush: Option<tokio::time::Instant> = None;
     let mut first_audio_sent_at: Option<tokio::time::Instant> = None;
     let mut pacer = Pacer::new(
         tokio::time::Instant::now(),
@@ -649,18 +655,21 @@ async fn run_stream<P: WsProtocol>(
         let no_speech_at = no_speech_deadline.unwrap_or_else(tokio::time::Instant::now);
 
         tokio::select! {
-            command = rx.recv(), if !ended && pending.is_none() && finish_after_flush.is_none() => {
+            command = rx.recv(), if !ended && pending.is_none() => {
                 let command = command.ok_or_else(|| format!("{name} audio queue closed unexpectedly"))?;
                 let now = tokio::time::Instant::now();
                 if P::TARGET_AUDIO_FRAME_BYTES == 0 {
-                    let at = match &command {
-                        StreamCommand::Audio(bytes) => pacer.reserve(
-                            now,
-                            Duration::from_secs_f64(bytes.len() as f64 / PCM_BYTES_PER_SECOND),
-                        ),
-                        StreamCommand::Finish(_) => now,
+                    let (write_item, at) = match command {
+                        StreamCommand::Audio(bytes) => {
+                            let at = pacer.reserve(
+                                now,
+                                Duration::from_secs_f64(bytes.len() as f64 / PCM_BYTES_PER_SECOND),
+                            );
+                            (PendingWrite::Audio(bytes), at)
+                        }
+                        StreamCommand::Finish(requested) => (PendingWrite::Finish(requested), now),
                     };
-                    pending = Some((command, at));
+                    pending = Some((write_item, at));
                 } else {
                     match command {
                         StreamCommand::Audio(bytes) => {
@@ -670,6 +679,7 @@ async fn run_stream<P: WsProtocol>(
                                 }
                                 coalesce_buf.extend_from_slice(&bytes);
                             }
+                            let mut finish_requested = None;
                             while coalesce_buf.len() < P::TARGET_AUDIO_FRAME_BYTES {
                                 match rx.try_recv() {
                                     Ok(StreamCommand::Audio(more)) => {
@@ -681,33 +691,25 @@ async fn run_stream<P: WsProtocol>(
                                         }
                                     }
                                     Ok(StreamCommand::Finish(requested)) => {
-                                        finish_after_flush = Some(requested);
+                                        finish_requested = Some(requested);
                                         break;
                                     }
                                     Err(_) => break,
                                 }
                             }
-                            if finish_after_flush.is_some()
-                                || coalesce_buf.len() >= P::TARGET_AUDIO_FRAME_BYTES
-                            {
+                            if let Some(requested) = finish_requested {
                                 coalesce_deadline = None;
                                 if !coalesce_buf.is_empty() {
                                     let bytes = std::mem::take(&mut coalesce_buf);
-                                    let at = pacer.reserve(
-                                        now,
-                                        Duration::from_secs_f64(
-                                            bytes.len() as f64 / PCM_BYTES_PER_SECOND,
-                                        ),
+                                    pacer.sent += Duration::from_secs_f64(
+                                        bytes.len() as f64 / PCM_BYTES_PER_SECOND,
                                     );
-                                    pending = Some((StreamCommand::Audio(bytes), at));
-                                } else if let Some(requested) = finish_after_flush.take() {
-                                    pending = Some((StreamCommand::Finish(requested), now));
+                                    pending = Some((PendingWrite::AudioAndFinish(bytes, requested), now));
+                                } else {
+                                    pending = Some((PendingWrite::Finish(requested), now));
                                 }
-                            }
-                        }
-                        StreamCommand::Finish(requested) => {
-                            coalesce_deadline = None;
-                            if !coalesce_buf.is_empty() {
+                            } else if coalesce_buf.len() >= P::TARGET_AUDIO_FRAME_BYTES {
+                                coalesce_deadline = None;
                                 let bytes = std::mem::take(&mut coalesce_buf);
                                 let at = pacer.reserve(
                                     now,
@@ -715,10 +717,19 @@ async fn run_stream<P: WsProtocol>(
                                         bytes.len() as f64 / PCM_BYTES_PER_SECOND,
                                     ),
                                 );
-                                finish_after_flush = Some(requested);
-                                pending = Some((StreamCommand::Audio(bytes), at));
+                                pending = Some((PendingWrite::Audio(bytes), at));
+                            }
+                        }
+                        StreamCommand::Finish(requested) => {
+                            coalesce_deadline = None;
+                            if !coalesce_buf.is_empty() {
+                                let bytes = std::mem::take(&mut coalesce_buf);
+                                pacer.sent += Duration::from_secs_f64(
+                                    bytes.len() as f64 / PCM_BYTES_PER_SECOND,
+                                );
+                                pending = Some((PendingWrite::AudioAndFinish(bytes, requested), now));
                             } else {
-                                pending = Some((StreamCommand::Finish(requested), now));
+                                pending = Some((PendingWrite::Finish(requested), now));
                             }
                         }
                     }
@@ -733,20 +744,30 @@ async fn run_stream<P: WsProtocol>(
                         now,
                         Duration::from_secs_f64(bytes.len() as f64 / PCM_BYTES_PER_SECOND),
                     );
-                    pending = Some((StreamCommand::Audio(bytes), at));
+                    pending = Some((PendingWrite::Audio(bytes), at));
                 }
             }
             _ = tokio::time::sleep_until(send_at), if pending.is_some() => {
-                let Some((command, _)) = pending.take() else { continue; };
-                let (messages, requested, is_audio) = match command {
-                    StreamCommand::Audio(bytes) => (protocol.audio_messages(bytes), None, true),
-                    StreamCommand::Finish(requested) => (protocol.finish_messages(), Some(requested), false),
+                let Some((write_item, _)) = pending.take() else { continue; };
+                let (messages, requested, is_audio) = match write_item {
+                    PendingWrite::Audio(bytes) => (protocol.audio_messages(bytes), None, true),
+                    PendingWrite::Finish(requested) => (protocol.finish_messages(), Some(requested), false),
+                    PendingWrite::AudioAndFinish(bytes, requested) => {
+                        let mut msgs = protocol.audio_messages(bytes);
+                        msgs.extend(protocol.finish_messages());
+                        (msgs, Some(requested), true)
+                    }
                 };
-                for message in messages {
-                    tokio::time::timeout(CONNECTION_TIMEOUT, write.send(message))
-                        .await
-                        .map_err(|_| format!("Timed out sending audio/end of stream to {name}"))?
-                        .map_err(|e| format!("Failed to send audio/end of stream to {name}: {e}"))?;
+                if !messages.is_empty() {
+                    tokio::time::timeout(CONNECTION_TIMEOUT, async {
+                        for message in messages {
+                            write.feed(message).await?;
+                        }
+                        write.flush().await
+                    })
+                    .await
+                    .map_err(|_| format!("Timed out sending audio/end of stream to {name}"))?
+                    .map_err(|e| format!("Failed to send audio/end of stream to {name}: {e}"))?;
                 }
                 if is_audio && first_audio_sent_at.is_none() {
                     first_audio_sent_at = Some(tokio::time::Instant::now());
@@ -754,8 +775,6 @@ async fn run_stream<P: WsProtocol>(
                 if let Some(requested) = requested {
                     ended = true;
                     finish_timing = Some((requested, tokio::time::Instant::now()));
-                } else if let Some(requested) = finish_after_flush.take() {
-                    pending = Some((StreamCommand::Finish(requested), tokio::time::Instant::now()));
                 }
             }
             message = read.next() => {

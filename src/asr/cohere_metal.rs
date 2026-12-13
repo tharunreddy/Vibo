@@ -11,7 +11,7 @@
 use crate::asr::{AsrProvider, AsrResult, AsrSession, AsrTimings, TextCallback};
 use crate::local::cohere_helper::{self, CohereHelperManager};
 use crate::local::kapitsa::KapitsaManager;
-use crate::local::post_process;
+use crate::local::post_process::{self, PostProcessError};
 use crate::settings::{self, Settings};
 use crate::telemetry;
 use std::future::Future;
@@ -104,6 +104,21 @@ impl AsrProvider for CohereMetalProvider {
         let helper = CohereHelperManager::global();
         // Spin up Apple Silicon GPU clocks while the user speaks.
         helper.keep_warm_start();
+
+        // Confirm managed Kapitsa is alive in the background while the user speaks so the
+        // stop-to-paste critical path can POST /v1/chat/completions directly without a serial
+        // GET /v1/models health round-trip.
+        if self.uses_managed_kapitsa
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let port = self.kapitsa_port;
+            let model = self.kapitsa_model.clone();
+            handle.spawn(async move {
+                if let Err(err) = KapitsaManager::global().ensure_running(port, &model).await {
+                    tracing::debug!(error = %err, "Background Kapitsa check during recording failed");
+                }
+            });
+        }
 
         Ok(Box::new(CohereMetalSession {
             helper,
@@ -262,46 +277,70 @@ impl AsrSession for CohereMetalSession {
             }
 
             // Always run post-processing in Local Mode (Smart Mode is always on).
-            // When `uses_managed_kapitsa` is false (custom base URL configured), skip local
-            // sidecar startup and talk directly to the configured OpenAI-compatible endpoint.
-            let kapitsa_ready = if self.uses_managed_kapitsa {
-                KapitsaManager::global()
-                    .ensure_ready(
-                        self.kapitsa_port,
-                        &self.kapitsa_model,
-                        KAPITSA_READY_TIMEOUT,
-                    )
-                    .await
-            } else {
-                Ok(())
-            };
+            // Fast path: POST directly to Kapitsa without a serial GET /v1/models round-trip on
+            // the critical path. Only if transport fails (e.g. sidecar crashed or still starting)
+            // and Kapitsa is Vibo-managed do we run `ensure_ready()` and retry once.
+            let first_attempt = post_process::post_process_checked(
+                &self.kapitsa_base_url,
+                &self.kapitsa_model,
+                &self.post_process_prompt,
+                &raw_text,
+            )
+            .await;
 
-            let (final_text, post_process_ms, post_process_model) = match kapitsa_ready {
-                Ok(()) => match post_process::post_process(
-                    &self.kapitsa_base_url,
-                    &self.kapitsa_model,
-                    &self.post_process_prompt,
-                    &raw_text,
-                )
-                .await
-                {
-                    Ok(polished) => (
-                        polished.text,
-                        Some(polished.duration_ms),
-                        Some(self.kapitsa_model.clone()),
-                    ),
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "Kapitsa post-processing failed; falling back to raw Cohere transcript"
-                        );
-                        (raw_text, None, None)
+            let (final_text, post_process_ms, post_process_model) = match first_attempt {
+                Ok(polished) => (
+                    polished.text,
+                    Some(polished.duration_ms),
+                    Some(self.kapitsa_model.clone()),
+                ),
+                Err(PostProcessError::Transport(first_err)) if self.uses_managed_kapitsa => {
+                    tracing::debug!(
+                        error = %first_err,
+                        "Kapitsa fast-path POST failed; verifying managed sidecar and retrying once"
+                    );
+                    match KapitsaManager::global()
+                        .ensure_ready(
+                            self.kapitsa_port,
+                            &self.kapitsa_model,
+                            KAPITSA_READY_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(()) => match post_process::post_process_checked(
+                            &self.kapitsa_base_url,
+                            &self.kapitsa_model,
+                            &self.post_process_prompt,
+                            &raw_text,
+                        )
+                        .await
+                        {
+                            Ok(polished) => (
+                                polished.text,
+                                Some(polished.duration_ms),
+                                Some(self.kapitsa_model.clone()),
+                            ),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err.into_message(),
+                                    "Kapitsa post-processing retry failed; falling back to raw Cohere transcript"
+                                );
+                                (raw_text, None, None)
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Kapitsa server unavailable; falling back to raw Cohere transcript"
+                            );
+                            (raw_text, None, None)
+                        }
                     }
-                },
+                }
                 Err(err) => {
                     tracing::warn!(
-                        error = %err,
-                        "Kapitsa server unavailable; falling back to raw Cohere transcript"
+                        error = %err.into_message(),
+                        "Kapitsa post-processing failed; falling back to raw Cohere transcript"
                     );
                     (raw_text, None, None)
                 }

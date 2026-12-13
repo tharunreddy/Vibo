@@ -379,6 +379,12 @@ impl KapitsaManager {
             "127.0.0.1".to_string(),
             "--port".to_string(),
             port.to_string(),
+            "--slots".to_string(),
+            "1".to_string(),
+            "--context".to_string(),
+            "8192".to_string(),
+            "--profile".to_string(),
+            "fast".to_string(),
             "--disk-cache".to_string(),
             "0".to_string(),
         ]
@@ -663,6 +669,9 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
         assert!(args.windows(2).any(|w| w == ["--port", "13122"]));
         assert!(args.windows(2).any(|w| w == ["--model", "qwen3.6-35b-a3b"]));
+        assert!(args.windows(2).any(|w| w == ["--slots", "1"]));
+        assert!(args.windows(2).any(|w| w == ["--context", "8192"]));
+        assert!(args.windows(2).any(|w| w == ["--profile", "fast"]));
         assert!(args.windows(2).any(|w| w == ["--disk-cache", "0"]));
     }
 

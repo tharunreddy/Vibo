@@ -58,7 +58,16 @@ const STANDBY_MIN_ROTATE_AGE: Duration = Duration::from_secs(5);
 const STANDBY_ROTATE_BACKOFF: Duration = Duration::from_secs(1);
 const STANDBY_ACTIVITY_START_TIMEOUT: Duration = Duration::from_secs(2);
 const STANDBY_CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(test)]
 const PCM_MIME_TYPE: &str = "audio/pcm;rate=16000";
+const ACTIVITY_START_JSON: &str = r#"{"realtimeInput":{"activityStart":{}}}"#;
+const ACTIVITY_END_JSON: &str = r#"{"realtimeInput":{"activityEnd":{}}}"#;
+const AUDIO_CHUNK_PREFIX: &str = concat!(
+    r#"{"realtimeInput":{"audio":{"mimeType":""#,
+    "audio/pcm;rate=16000",
+    r#"","data":""#
+);
+const AUDIO_CHUNK_SUFFIX: &str = r#""}}}"#;
 
 static STANDBY: OnceLock<Arc<StandbyPool>> = OnceLock::new();
 
@@ -142,6 +151,7 @@ impl AsrProvider for GeminiLiveProvider {
             &self.endpoint,
             &self.api_key,
             &self.config,
+            true,
             on_partial,
             on_error,
         )?;
@@ -211,23 +221,14 @@ fn setup_message(config: &GeminiSessionConfig) -> Value {
     })
 }
 
-fn activity_start_message() -> Value {
-    json!({ "realtimeInput": { "activityStart": {} } })
-}
-
-fn activity_end_message() -> Value {
-    json!({ "realtimeInput": { "activityEnd": {} } })
-}
-
-fn audio_chunk_message(pcm16_le: &[u8]) -> Value {
-    json!({
-        "realtimeInput": {
-            "audio": {
-                "mimeType": PCM_MIME_TYPE,
-                "data": BASE64.encode(pcm16_le),
-            }
-        }
-    })
+fn audio_chunk_json(pcm16_le: &[u8]) -> String {
+    let b64_len = pcm16_le.len().div_ceil(3) * 4;
+    let mut out =
+        String::with_capacity(AUDIO_CHUNK_PREFIX.len() + b64_len + AUDIO_CHUNK_SUFFIX.len());
+    out.push_str(AUDIO_CHUNK_PREFIX);
+    BASE64.encode_string(pcm16_le, &mut out);
+    out.push_str(AUDIO_CHUNK_SUFFIX);
+    out
 }
 
 fn extract_json_error(value: &Value) -> Option<(Option<u64>, Option<&str>, String)> {
@@ -429,7 +430,7 @@ async fn connect_and_setup(
 
                 if send_activity_start {
                     socket
-                        .send(Message::Text(activity_start_message().to_string().into()))
+                        .send(Message::Text(ACTIVITY_START_JSON.into()))
                         .await
                         .map_err(|e| {
                             ConnectError::Retryable(format!(
@@ -519,12 +520,12 @@ impl WsProtocol for GeminiProtocol {
         }
         pcm16_le
             .chunks(Self::MAX_AUDIO_FRAME_BYTES.max(1))
-            .map(|chunk| Message::Text(audio_chunk_message(chunk).to_string().into()))
+            .map(|chunk| Message::Text(audio_chunk_json(chunk).into()))
             .collect()
     }
 
     fn finish_messages(&self) -> Vec<Message> {
-        vec![Message::Text(activity_end_message().to_string().into())]
+        vec![Message::Text(ACTIVITY_END_JSON.into())]
     }
 
     fn on_text(&mut self, text: &str, ended: bool) -> Result<ProtocolEvent, String> {
@@ -1119,20 +1120,26 @@ async fn run_standby_keeper(
 }
 
 async fn claim_or_connect(
-    pool: &StandbyPool,
+    pool: &Arc<StandbyPool>,
     endpoint: &str,
     secret: &str,
     config: &GeminiSessionConfig,
+    replenish_on_claim: bool,
 ) -> Result<(Socket, bool), String> {
     let key = StandbyKey::new(endpoint, secret, config);
     if let Some(mut socket) = pool.claim(&key).await {
         match tokio::time::timeout(
             STANDBY_ACTIVITY_START_TIMEOUT,
-            socket.send(Message::Text(activity_start_message().to_string().into())),
+            socket.send(Message::Text(ACTIVITY_START_JSON.into())),
         )
         .await
         {
-            Ok(Ok(())) => return Ok((socket, true)),
+            Ok(Ok(())) => {
+                if replenish_on_claim {
+                    pool.warm(key, StandbyTimings::default());
+                }
+                return Ok((socket, true));
+            }
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "Pre-warmed socket failed on activityStart; reconnecting fresh");
             }
@@ -1161,6 +1168,7 @@ fn start_session_with_pool(
     endpoint: &str,
     secret: &str,
     config: &GeminiSessionConfig,
+    replenish_on_claim: bool,
     on_partial: TextCallback,
     on_error: TextCallback,
 ) -> Result<WsStreamSession, String> {
@@ -1174,8 +1182,14 @@ fn start_session_with_pool(
 
     Ok(WsStreamSession::spawn(
         async move {
-            let (socket, standby_hit) =
-                claim_or_connect(&pool, &endpoint, &connect_secret, &config).await?;
+            let (socket, standby_hit) = claim_or_connect(
+                &pool,
+                &endpoint,
+                &connect_secret,
+                &config,
+                replenish_on_claim,
+            )
+            .await?;
             Ok(ConnectedSession {
                 socket,
                 protocol: GeminiProtocol::new(),
@@ -1315,6 +1329,7 @@ mod tests {
                 &endpoint,
                 "test-key",
                 &GeminiSessionConfig::default(),
+                false,
                 Arc::new(move |t| partials_clone.lock().unwrap().push(t)),
                 Arc::new(|_| {}),
             )
@@ -1373,6 +1388,7 @@ mod tests {
                 &endpoint,
                 "test-key",
                 &cfg,
+                false,
                 Arc::new(|_| {}),
                 Arc::new(|_| {}),
             )
@@ -1475,6 +1491,7 @@ mod tests {
                 &endpoint,
                 "test-key",
                 &cfg,
+                false,
                 Arc::new(|_| {}),
                 Arc::new(|_| {}),
             )
@@ -1615,6 +1632,7 @@ mod tests {
                 &endpoint,
                 "test-key",
                 &GeminiSessionConfig::default(),
+                false,
                 Arc::new(|_| {}),
                 Arc::new(|_| {}),
             )
@@ -1647,5 +1665,26 @@ mod tests {
         );
         assert!(!msg.contains("AIzaSecret123"));
         assert!(msg.contains("key=[REDACTED]&foo=bar"));
+    }
+
+    #[test]
+    fn direct_json_builders_match_expected_wire_format() {
+        let pcm = [0x01_u8, 0x02, 0x03, 0x04, 0x05];
+        let audio_val: Value = serde_json::from_str(&audio_chunk_json(&pcm)).unwrap();
+        assert_eq!(
+            audio_val,
+            json!({
+                "realtimeInput": {
+                    "audio": {
+                        "mimeType": PCM_MIME_TYPE,
+                        "data": BASE64.encode(pcm),
+                    }
+                }
+            })
+        );
+        let start_val: Value = serde_json::from_str(ACTIVITY_START_JSON).unwrap();
+        assert_eq!(start_val, json!({"realtimeInput": {"activityStart": {}}}));
+        let end_val: Value = serde_json::from_str(ACTIVITY_END_JSON).unwrap();
+        assert_eq!(end_val, json!({"realtimeInput": {"activityEnd": {}}}));
     }
 }

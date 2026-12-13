@@ -97,6 +97,7 @@ struct RunningHelper {
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     active_pid: Arc<AtomicU32>,
+    loaded_dir: Option<PathBuf>,
 }
 
 impl RunningHelper {
@@ -141,9 +142,10 @@ impl RunningHelper {
 
         Ok(Self {
             child,
-            stdin: BufWriter::new(stdin),
+            stdin: BufWriter::with_capacity(64 * 1024, stdin),
             stdout: BufReader::new(stdout),
             active_pid,
+            loaded_dir: None,
         })
     }
 
@@ -249,13 +251,12 @@ fn kill_pid_force(pid: u32) {
 fn kill_pid_force(_pid: u32) {}
 
 pub(crate) fn write_f32_le(writer: &mut impl Write, samples: &[f32]) -> std::io::Result<()> {
-    let mut chunk_buf = [0u8; 8192];
+    let mut chunk_buf = [0u8; 65_536];
     let floats_per_chunk = chunk_buf.len() / 4;
     for chunk in samples.chunks(floats_per_chunk) {
-        for (idx, sample) in chunk.iter().enumerate() {
-            let bytes = sample.to_le_bytes();
-            let off = idx * 4;
-            chunk_buf[off..off + 4].copy_from_slice(&bytes);
+        let (slots, _) = chunk_buf.as_chunks_mut::<4>();
+        for (dst, sample) in slots.iter_mut().zip(chunk.iter()) {
+            *dst = sample.to_le_bytes();
         }
         writer.write_all(&chunk_buf[..chunk.len() * 4])?;
     }
@@ -562,6 +563,7 @@ fn handle_load(
             .error
             .unwrap_or_else(|| "Cohere Metal load failed".to_string()));
     }
+    helper.loaded_dir = Some(model_dir.to_path_buf());
     let load_ms = resp.load_ms.unwrap_or(0.0);
     if resp.already_loaded != Some(true) {
         tracing::info!(
@@ -583,20 +585,23 @@ fn handle_transcribe(
     mode: &str,
     samples: &[f32],
 ) -> Result<TranscribeOutcome, String> {
-    if !settings::cohere_model_dir_is_ready(model_dir) {
-        return Err(format!(
-            "Cohere Metal model not found at {}. Run ./scripts/setup-cohere-metal-model.sh",
-            model_dir.display()
-        ));
-    }
     if samples.len() > MAX_COHERE_SAMPLES {
         return Err(format!(
             "Audio recording exceeds maximum local length ({} samples)",
             MAX_COHERE_SAMPLES
         ));
     }
-    let dir_str = model_dir.to_string_lossy().to_string();
     let helper = ensure_helper(slot, finder, active_pid)?;
+    // Skip redundant stat() syscalls when this live helper already has `model_dir` loaded.
+    if helper.loaded_dir.as_deref() != Some(model_dir)
+        && !settings::cohere_model_dir_is_ready(model_dir)
+    {
+        return Err(format!(
+            "Cohere Metal model not found at {}. Run ./scripts/setup-cohere-metal-model.sh",
+            model_dir.display()
+        ));
+    }
+    let dir_str = model_dir.to_string_lossy().to_string();
     let req = HelperRequest {
         cmd: "transcribe",
         model_dir: Some(&dir_str),
@@ -619,6 +624,7 @@ fn handle_transcribe(
             .error
             .unwrap_or_else(|| "Cohere Metal transcription failed".to_string()));
     }
+    helper.loaded_dir = Some(model_dir.to_path_buf());
     let wall_ms = telemetry::ms(started.elapsed());
     let asr_ms = resp
         .asr_ms
