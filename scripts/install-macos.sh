@@ -241,6 +241,30 @@ if [[ -n "$HELPER_BIN" ]]; then
     chmod +x "$HELPER_DEST/vibo-cohere-helper"
     if [[ -n "$HELPER_BUNDLE" ]]; then
         cp -R "$HELPER_BUNDLE" "$HELPER_DEST/"
+        # `swift build` emits a flat resource bundle (no Contents/Info.plist), which
+        # codesign rejects as "bundle format unrecognized". Convert it to the standard
+        # macOS layout; Bundle.module resource lookups resolve Contents/Resources.
+        STAGED_BUNDLE="$HELPER_DEST/$(basename "$HELPER_BUNDLE")"
+        if [[ ! -f "$STAGED_BUNDLE/Contents/Info.plist" ]]; then
+            mkdir -p "$STAGED_BUNDLE/Contents/Resources"
+            find "$STAGED_BUNDLE" -mindepth 1 -maxdepth 1 ! -name Contents -exec mv {} "$STAGED_BUNDLE/Contents/Resources/" \;
+            cat > "$STAGED_BUNDLE/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.tharunreddy.vibo.cohere-metal-resources</string>
+    <key>CFBundleName</key>
+    <string>cohere-metal_CohereMetal</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+</dict>
+</plist>
+PLIST
+        fi
     fi
 fi
 
