@@ -648,7 +648,8 @@ fn make_table_column(
     col.setWidth(width);
     col.setMinWidth(min_width);
     col.setResizingMask(
-        NSTableColumnResizingOptions::AutoresizingMask | NSTableColumnResizingOptions::UserResizingMask,
+        NSTableColumnResizingOptions::AutoresizingMask
+            | NSTableColumnResizingOptions::UserResizingMask,
     );
     col
 }
@@ -1053,7 +1054,14 @@ mod tests {
 
         // Editing row 1 cleanly updates it in place
         assert_eq!(
-            apply_form_entry(&mut entries, Some(1), "Vibo", "Vebo, Veebo", "Dictation app", 2),
+            apply_form_entry(
+                &mut entries,
+                Some(1),
+                "Vibo",
+                "Vebo, Veebo",
+                "Dictation app",
+                2
+            ),
             ApplyOutcome::Updated {
                 index: 1,
                 word: "Vibo".into()

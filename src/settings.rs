@@ -905,8 +905,15 @@ mod tests {
         fs::write(&legacy_path, legacy_json.to_string()).unwrap();
 
         let loaded_legacy = Settings::load_from(&legacy_path);
-        assert_eq!(loaded_legacy.post_process_prompt, DEFAULT_POST_PROCESS_PROMPT);
-        assert!(loaded_legacy.post_process_prompt.contains(VOCABULARY_PLACEHOLDER));
+        assert_eq!(
+            loaded_legacy.post_process_prompt,
+            DEFAULT_POST_PROCESS_PROMPT
+        );
+        assert!(
+            loaded_legacy
+                .post_process_prompt
+                .contains(VOCABULARY_PLACEHOLDER)
+        );
 
         let custom_path = dir.path().join("custom.json");
         fs::write(
@@ -938,7 +945,11 @@ mod tests {
         let rendered = render_post_process_prompt(DEFAULT_POST_PROCESS_PROMPT, &entries);
         assert!(!rendered.contains(VOCABULARY_PLACEHOLDER));
         assert!(rendered.contains("<vocabulary>"));
-        assert!(rendered.contains("- Vibo (commonly misheard as: Vebo, Veebo) — Native macOS dictation app"));
+        assert!(
+            rendered.contains(
+                "- Vibo (commonly misheard as: Vebo, Veebo) — Native macOS dictation app"
+            )
+        );
         assert!(rendered.contains("- Kapitsa (commonly misheard as: Capitsa)\n"));
         assert!(rendered.contains("- objc2 — Rust Objective-C bindings\n"));
         assert!(rendered.contains("- Cohere\n</vocabulary>"));
