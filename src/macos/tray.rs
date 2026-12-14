@@ -830,11 +830,9 @@ fn populate_menu_items(
     menu.addItem(&engine_root);
 
     // Shared Custom Vocabulary editor (Cloud uses canonical words; Local injects all 3 fields at {{vocabulary}})
-    let vocab_count = settings::normalize_custom_vocabulary(
-        &s.custom_vocabulary,
-        GEMINI_MAX_CUSTOM_VOCABULARY,
-    )
-    .len();
+    let vocab_count =
+        settings::normalize_custom_vocabulary(&s.custom_vocabulary, GEMINI_MAX_CUSTOM_VOCABULARY)
+            .len();
     let vocab_title = if vocab_count == 0 {
         "Custom Vocabulary…".to_string()
     } else {

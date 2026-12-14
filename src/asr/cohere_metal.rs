@@ -535,7 +535,10 @@ while True:
         let payload: serde_json::Value = serde_json::from_str(json_body).unwrap();
         let system_content = payload["messages"][0]["content"].as_str().unwrap();
         assert!(system_content.contains("<vocabulary>"));
-        assert!(system_content.contains("- Kapitsa (commonly misheard as: Capitsa) — Local MLX LLM server"));
+        assert!(
+            system_content
+                .contains("- Kapitsa (commonly misheard as: Capitsa) — Local MLX LLM server")
+        );
         assert!(!system_content.contains(settings::VOCABULARY_PLACEHOLDER));
 
         // Without the placeholder in post_process_prompt, vocabulary is not injected.
