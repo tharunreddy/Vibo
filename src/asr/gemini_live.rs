@@ -107,7 +107,7 @@ impl fmt::Debug for GeminiLiveProvider {
 
 impl GeminiLiveProvider {
     pub fn from_settings(settings: &Settings) -> Self {
-        let custom_vocabulary = settings::normalize_custom_vocabulary(
+        let custom_vocabulary = settings::custom_vocabulary_words(
             &settings.custom_vocabulary,
             GEMINI_MAX_CUSTOM_VOCABULARY,
         );
@@ -1275,6 +1275,23 @@ mod tests {
             with_hints["setup"]["inputAudioTranscription"]["customVocabulary"],
             json!(["Vibo"])
         );
+    }
+
+    #[test]
+    fn from_settings_sends_only_canonical_words_to_gemini_live() {
+        let settings = Settings {
+            custom_vocabulary: vec![
+                settings::VocabularyEntry::new(
+                    "Kapitsa",
+                    vec!["Capitsa".into(), "Kapitza".into()],
+                    "Local MLX LLM server",
+                ),
+                settings::VocabularyEntry::word_only("Vibo"),
+            ],
+            ..Default::default()
+        };
+        let provider = GeminiLiveProvider::from_settings(&settings);
+        assert_eq!(provider.config.custom_vocabulary, vec!["Kapitsa", "Vibo"]);
     }
 
     #[tokio::test]

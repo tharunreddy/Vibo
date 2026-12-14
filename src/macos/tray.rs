@@ -829,50 +829,48 @@ fn populate_menu_items(
     engine_root.setSubmenu(Some(&engine_menu));
     menu.addItem(&engine_root);
 
+    // Shared Custom Vocabulary editor (Cloud uses canonical words; Local injects all 3 fields at {{vocabulary}})
+    let vocab_count = settings::normalize_custom_vocabulary(
+        &s.custom_vocabulary,
+        GEMINI_MAX_CUSTOM_VOCABULARY,
+    )
+    .len();
+    let vocab_title = if vocab_count == 0 {
+        "Custom Vocabulary…".to_string()
+    } else {
+        format!("Custom Vocabulary ({vocab_count})…")
+    };
+    menu.addItem(&make_item(
+        mtm,
+        &vocab_title,
+        "",
+        TAG_CUSTOM_VOCAB,
+        t,
+        true,
+        false,
+    ));
+
     // Mode-specific controls
     *inner.kapitsa_root.borrow_mut() = None;
-    match s.engine {
-        DictationEngine::Cloud => {
-            let vocab_count = settings::normalize_custom_vocabulary(
-                &s.custom_vocabulary,
-                GEMINI_MAX_CUSTOM_VOCABULARY,
-            )
-            .len();
-            let vocab_title = if vocab_count == 0 {
-                "Custom Vocabulary…".to_string()
-            } else {
-                format!("Custom Vocabulary ({vocab_count})…")
-            };
-            menu.addItem(&make_item(
-                mtm,
-                &vocab_title,
-                "",
-                TAG_CUSTOM_VOCAB,
-                t,
-                true,
-                false,
-            ));
-        }
-        DictationEngine::Local => {
-            menu.addItem(&make_item(
-                mtm,
-                "Post-Processing Prompt…",
-                "",
-                TAG_POST_PROCESS_PROMPT,
-                t,
-                true,
-                false,
-            ));
+    if s.engine == DictationEngine::Local {
+        menu.addItem(&make_item(
+            mtm,
+            "Post-Processing Prompt…",
+            "",
+            TAG_POST_PROCESS_PROMPT,
+            t,
+            true,
+            false,
+        ));
 
-            *t.ivars().kapitsa_models.borrow_mut() = snap.kapitsa_models.clone();
-            let active_model = s.effective_kapitsa_model();
-            let kap_menu = build_kapitsa_submenu(mtm, t, &snap.kapitsa_models, active_model);
-            let kap_root = make_header(mtm, &format!("Kapitsa Model ({active_model})"));
-            kap_root.setEnabled(true);
-            kap_root.setSubmenu(Some(&kap_menu));
-            menu.addItem(&kap_root);
-            *inner.kapitsa_root.borrow_mut() = Some(kap_root);
-        }
+        *t.ivars().kapitsa_models.borrow_mut() = snap.kapitsa_models.clone();
+        let active_model = s.effective_kapitsa_model();
+        let kap_menu = build_kapitsa_submenu(mtm, t, &snap.kapitsa_models, active_model);
+        let kap_root = make_header(mtm, &format!("Kapitsa Model ({active_model})"));
+        kap_root.setEnabled(true);
+        kap_root.setSubmenu(Some(&kap_menu));
+        menu.addItem(&kap_root);
+        *inner.kapitsa_root.borrow_mut() = Some(kap_root);
     }
 
     // Microphone submenu (populated lazily in menuWillOpen: from the live device list).
@@ -1179,52 +1177,6 @@ fn make_scrollable_text_view(
     (scroll, text_view)
 }
 
-/// Shows a native modal alert to edit custom vocabulary phrases (one per line or comma-separated).
-pub fn prompt_custom_vocabulary_on_main(
-    current_words: Vec<String>,
-    on_save: impl FnOnce(Vec<String>) + Send + 'static,
-) {
-    DispatchQueue::main().exec_async(move || {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let app = NSApplication::sharedApplication(mtm);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-
-        let normalized =
-            settings::normalize_custom_vocabulary(&current_words, GEMINI_MAX_CUSTOM_VOCABULARY);
-        let initial_text = settings::format_custom_vocabulary_input(&normalized);
-
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str("Custom Vocabulary"));
-        alert.setInformativeText(&NSString::from_str(&format!(
-            "Add words, names, or phrases to bias Gemini Transcribe Live 1 recognition ({} / {} saved).\nEnter one per line or comma-separated. Press ⌘↵ to save.",
-            normalized.len(),
-            GEMINI_MAX_CUSTOM_VOCABULARY,
-        )));
-        let save_btn = alert.addButtonWithTitle(&NSString::from_str("Save"));
-        let _cancel_btn = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-
-        let (scroll, text_view) =
-            make_scrollable_text_view(mtm, NSSize::new(380.0, 180.0), 13.0, &initial_text);
-        alert.setAccessoryView(Some(&scroll));
-        alert.layout();
-        // Require ⌘↵ to submit so bare Return inserts a new line inside NSTextView.
-        save_btn.setKeyEquivalent(&NSString::from_str("\r"));
-        save_btn.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
-        let _ = alert.window().makeFirstResponder(Some(&text_view));
-
-        let response = alert.runModal();
-        if response == NSAlertFirstButtonReturn {
-            let raw = text_view.string().to_string();
-            let parsed =
-                settings::parse_custom_vocabulary_input(&raw, GEMINI_MAX_CUSTOM_VOCABULARY);
-            on_save(parsed);
-        }
-    });
-}
-
 /// Shows a native modal alert to view or edit the Kapitsa post-processing system prompt.
 pub fn prompt_post_process_prompt_on_main(
     current_prompt: String,
@@ -1241,7 +1193,7 @@ pub fn prompt_post_process_prompt_on_main(
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str("Post-Processing Prompt"));
         alert.setInformativeText(&NSString::from_str(
-            "System prompt sent verbatim to Kapitsa to polish Cohere transcripts.\nTranscripts are always wrapped in <transcript>…</transcript>. Press ⌘↵ to save.",
+            "System prompt sent to Kapitsa to polish Cohere transcripts.\nUse {{vocabulary}} to inject saved custom vocabulary entries (omitted when empty). Transcripts are wrapped in <transcript>…</transcript>. Press ⌘↵ to save.",
         ));
         let save_btn = alert.addButtonWithTitle(&NSString::from_str("Save"));
         let _reset_btn = alert.addButtonWithTitle(&NSString::from_str("Reset to Default"));

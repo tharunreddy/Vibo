@@ -23,7 +23,7 @@ Switch engines anytime from the menu bar (**Engine** submenu). Smart Mode post-p
 | **Median Stop → Paste** | **~299 ms** (~6.7 ms local overhead) | **~175 ms** (~36 ms ASR + ~135 ms LLM + ~4.6 ms overhead) |
 | **Memory Requirement** | **~31 MB RAM** (~44 MB RSS) — runs on any Mac | **Apple Silicon with ample RAM — 48 GB+ unified memory recommended** |
 | **macOS Requirement** | macOS 13.0+ (Apple Silicon or Intel) | macOS 26+ on Apple Silicon (Metal 4 tensor ops) |
-| **Languages** | Auto-detects 88 languages + up to 1,000 custom vocabulary phrases | 14 languages (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or `auto`) |
+| **Languages & Vocabulary** | Auto-detects 88 languages + up to 1,000 custom vocabulary words | 14 languages (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or `auto`) + structured custom vocabulary (`word`, `misspellings`, `description`) injected via `{{vocabulary}}` |
 | **Privacy / Network** | Streams audio to Gemini Live API | 100% on-device — zero audio or text leaves your Mac |
 
 > [!IMPORTANT]
@@ -174,13 +174,13 @@ Most options can be configured directly from the menu bar; advanced options can 
 | `gemini_api_key` | `string` | `""` | Gemini API key (falls back to `$GEMINI_API_KEY` if empty). Also supports `auth_tokens/...` ephemeral tokens. |
 | `gemini_live_endpoint` | `string` | `wss://generativelanguage.googleapis.com/.../BidiGenerateContent` | Custom `ws://` or `wss://` Gemini Live endpoint URL. |
 | `language_codes` | `string[]` | `[]` | Optional BCP-47 language hints for Cloud Mode (e.g. `["en-US"]`). Empty enables automatic 88-language detection. |
-| `custom_vocabulary` | `string[]` | `[]` | Up to 1,000 recognition-biasing terms/phrases for Gemini Live (Cloud Mode only). |
+| `custom_vocabulary` | `object[]` | `[]` | Up to 1,000 structured entries `{"word": "Kapitsa", "misspellings": ["Capitsa"], "description": "Local MLX LLM server"}` (also accepts legacy plain strings). Cloud Mode biases Gemini Live on `word`; Local Mode expands all 3 fields at `{{vocabulary}}` in `post_process_prompt`. |
 | `local_asr_model_dir` | `string` | `""` | Exported `cohere-metal` model directory. Empty uses `$COHERE_METAL_DIR` or `~/.cache/cohere-metal/nano`. |
 | `local_asr_language` | `string` | `"en"` | Cohere Transcribe 2.0 Nano language (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or `auto`). |
 | `local_kapitsa_port` | `number` | `13122` | Loopback port for local Kapitsa server (shared with Handy to reuse an already-loaded model). |
 | `local_kapitsa_base_url` | `string` | `""` | Optional custom OpenAI-compatible base URL. Empty uses `http://127.0.0.1:<local_kapitsa_port>/v1`. |
 | `local_kapitsa_model` | `string` | `"qwen3.6-35b-a3b"` | Kapitsa model ID used for local post-processing. |
-| `post_process_prompt` | `string` | *(Handy Optimized 200T)* | System prompt sent verbatim to Kapitsa for local post-processing (editable from the menu bar). |
+| `post_process_prompt` | `string` | *(Handy Optimized 200T + `{{vocabulary}}`)* | System prompt sent to Kapitsa for local post-processing (editable from the menu bar). Include `{{vocabulary}}` where custom vocabulary entries should be injected (omitted cleanly when empty). |
 | `shortcut` | `string` | `"option_right+command_right"` | `handy-keys` binding string (e.g. `"option+space"`, `"option_right"`, `"command_right"`). |
 | `shortcut_activation` | `string` | `"hold_or_toggle"` | `"hold_or_toggle"`, `"push_to_talk"`, or `"toggle"`. |
 | `hold_threshold_ms` | `number` | `300` | Hold duration (ms) distinguishing hold vs. tap in `hold_or_toggle` mode. |

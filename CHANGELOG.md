@@ -2,6 +2,14 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.3.0] - 2026-12-13
+
+### Added
+
+- **Structured 3-component custom vocabulary (`VocabularyEntry`)** — Upgraded `custom_vocabulary` in `settings.json` from plain strings to structured entries with three fields: canonical `word`, optional `misspellings` (common ASR mishearings/variations), and optional `description` (definition/context). Legacy string arrays deserialize seamlessly for backwards compatibility.
+- **Local Mode `{{vocabulary}}` prompt injection** — Added an explicit `{{vocabulary}}` placeholder to `DEFAULT_POST_PROCESS_PROMPT` (auto-upgrading unmodified legacy default prompts on load while leaving customized prompts untouched). In Local Mode, `CohereMetalProvider` expands `{{vocabulary}}` into a structured `<vocabulary>…</vocabulary>` block for Kapitsa post-processing and collapses it cleanly when empty; Cloud Mode continues sending each entry's canonical `word` to Gemini Live's `customVocabulary`.
+- **Native macOS Custom Vocabulary editor window** — Replaced the single text-area alert with a dedicated native `NSWindow` editor (`src/macos/vocab_editor.rs`) featuring a 3-column `NSTableView` (**Correct Word**, **Common Misspellings**, **Description / Definition**), inline Add/Update/New/Remove controls, keyboard shortcuts (`↵` to apply, `⌘↵` to save, `Esc` to cancel), and auto-commit of pending form edits on Save, accessible from the menu bar in both Local and Cloud modes.
+
 ## [1.2.0] - 2026-12-13
 
 ### Performance & Efficiency

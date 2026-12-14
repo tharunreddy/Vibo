@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod overlay;
 pub mod permissions;
 pub mod tray;
+pub mod vocab_editor;
 
 use block2::RcBlock;
 use objc2::MainThreadMarker;

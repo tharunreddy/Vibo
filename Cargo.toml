@@ -1,6 +1,6 @@
 [package]
 name = "vibo"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
@@ -41,6 +41,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSBundle",
     "NSData",
     "NSGeometry",
+    "NSIndexSet",
     "NSNotification",
     "NSObject",
     "NSString",
@@ -52,6 +53,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSAppearance",
     "NSApplication",
     "NSBezierPath",
+    "NSBox",
     "NSButton",
     "NSCell",
     "NSColor",
@@ -77,10 +79,16 @@ objc2-app-kit = { version = "0.3", features = [
     "NSSound",
     "NSStatusBar",
     "NSStatusItem",
+    "NSTableCellView",
+    "NSTableColumn",
+    "NSTableHeaderView",
+    "NSTableRowView",
+    "NSTableView",
     "NSText",
     "NSTextContainer",
     "NSTextField",
     "NSTextView",
+    "NSUserInterfaceItemIdentification",
     "NSView",
     "NSWindow",
     "NSWorkspace",

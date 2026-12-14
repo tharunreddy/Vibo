@@ -4,9 +4,9 @@
 //! Architecture:
 //! - Delegates raw 16 kHz `f32` PCM IPC and GPU keep-warm to [`CohereHelperManager`].
 //! - Pipes the clean Cohere transcript into local Kapitsa (or a custom OpenAI-compatible
-//!   endpoint when `local_kapitsa_base_url` is configured) with the user's system prompt
-//!   verbatim and fixed `<transcript>...</transcript>` user framing, falling back to the
-//!   raw Cohere transcript if post-processing fails or times out.
+//!   endpoint when `local_kapitsa_base_url` is configured) with the user's rendered system
+//!   prompt (expanding `{{vocabulary}}` when present) and fixed `<transcript>...</transcript>`
+//!   user framing, falling back to the raw Cohere transcript if post-processing fails or times out.
 
 use crate::asr::{AsrProvider, AsrResult, AsrSession, AsrTimings, TextCallback};
 use crate::local::cohere_helper::{self, CohereHelperManager};
@@ -47,7 +47,7 @@ impl CohereMetalProvider {
             kapitsa_port: settings.effective_kapitsa_port(),
             kapitsa_base_url: settings.effective_kapitsa_base_url(),
             kapitsa_model: settings.effective_kapitsa_model().to_string(),
-            post_process_prompt: settings.effective_post_process_prompt().to_string(),
+            post_process_prompt: settings.render_post_process_prompt(),
         }
     }
 
@@ -464,6 +464,88 @@ while True:
             Some("custom-model")
         );
         assert!(result.timings.eos_to_final_ms.is_some());
+        helper.shutdown();
+    }
+
+    async fn spawn_mock_llm_capturing(
+        status: &'static str,
+        body: String,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 32_768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(raw_req);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/v1"), rx)
+    }
+
+    #[tokio::test]
+    async fn injects_structured_vocabulary_into_kapitsa_system_prompt() {
+        let (_dir, model_dir, helper) = make_mock_cohere_env();
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {"content": "Using Kapitsa on Vibo."},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string();
+        let (base_url, req_rx) = spawn_mock_llm_capturing("200 OK", body).await;
+
+        let settings = Settings {
+            local_kapitsa_base_url: base_url.clone(),
+            local_kapitsa_model: "custom-model".into(),
+            custom_vocabulary: vec![settings::VocabularyEntry::new(
+                "Kapitsa",
+                vec!["Capitsa".into()],
+                "Local MLX LLM server",
+            )],
+            ..Default::default()
+        };
+        let provider = CohereMetalProvider::from_settings(&settings);
+        let session = Box::new(CohereMetalSession {
+            helper: Arc::clone(&helper),
+            model_dir,
+            language: provider.language,
+            uses_managed_kapitsa: false,
+            kapitsa_port: 1,
+            kapitsa_base_url: provider.kapitsa_base_url,
+            kapitsa_model: provider.kapitsa_model,
+            post_process_prompt: provider.post_process_prompt,
+            pcm: Mutex::new(vec![0.1, 0.2]),
+            pcm_capped_logged: AtomicBool::new(false),
+            keep_warm_stopped: AtomicBool::new(false),
+        });
+
+        let result = session.finish(Instant::now()).await.unwrap();
+        assert_eq!(result.text, "Using Kapitsa on Vibo.");
+
+        let raw_http = req_rx.await.unwrap();
+        let json_body = raw_http.split("\r\n\r\n").nth(1).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(json_body).unwrap();
+        let system_content = payload["messages"][0]["content"].as_str().unwrap();
+        assert!(system_content.contains("<vocabulary>"));
+        assert!(system_content.contains("- Kapitsa (commonly misheard as: Capitsa) — Local MLX LLM server"));
+        assert!(!system_content.contains(settings::VOCABULARY_PLACEHOLDER));
+
+        // Without the placeholder in post_process_prompt, vocabulary is not injected.
+        let no_placeholder = Settings {
+            post_process_prompt: "Polish only.".into(),
+            ..settings
+        };
+        let provider_no_placeholder = CohereMetalProvider::from_settings(&no_placeholder);
+        assert_eq!(provider_no_placeholder.post_process_prompt, "Polish only.");
+
         helper.shutdown();
     }
 
