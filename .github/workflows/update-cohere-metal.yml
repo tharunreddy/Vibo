@@ -241,11 +241,11 @@ jobs:
             gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file "$BODY_FILE"
             echo "Updated PR #${EXISTING_PR} to \`${TARGET_SHORT}\`." >> "$GITHUB_STEP_SUMMARY"
           else
-            DRAFT_FLAG=()
             if [[ "$BUILD_STATUS" == "failed" ]]; then
-              DRAFT_FLAG=(--draft)
+              PR_URL="$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE" --draft)"
+            else
+              PR_URL="$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE")"
             fi
-            PR_URL="$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file "$BODY_FILE" "${DRAFT_FLAG[@]}")"
             echo "Opened PR: ${PR_URL}" >> "$GITHUB_STEP_SUMMARY"
           fi
 
