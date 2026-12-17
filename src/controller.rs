@@ -887,6 +887,7 @@ impl AppController {
                     &active.model,
                     active.mode,
                 );
+                record.microphone = Some(active.capture.device_name.clone());
 
                 // Consumer was already unparked by `signal_stop()`; joining it drains the ring
                 // buffer and flushes the resampler in <1 ms while CoreAudio teardown runs detached.

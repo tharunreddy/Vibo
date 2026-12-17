@@ -2,6 +2,17 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.3.1] - 2026-12-16
+
+### Added
+
+- **Microphone telemetry logging** — Recorded the resolved CoreAudio input device name (`microphone`) in `~/Library/Logs/Vibo/transcriptions.jsonl` and in the `dictation completed` summary in `vibo.log`.
+
+### Fixed & Updated
+
+- **Signable CohereMetal resource bundle layout** — Structured the bundled `CohereMetal` resources for clean macOS code signing.
+- **Dependency updates** — Updated `cohere-metal` to `640c718`, `reqwest` to `0.13.5`, and Cargo patch dependencies.
+
 ## [1.3.0] - 2026-12-13
 
 ### Added

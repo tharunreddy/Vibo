@@ -331,6 +331,8 @@ pub struct DictationRecord {
     pub provider_id: String,
     pub model: String,
     pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<String>,
     pub outcome: DictationOutcome,
     pub standby_hit: bool,
     pub audio_duration_ms: f64,
@@ -368,6 +370,7 @@ impl DictationRecord {
             provider_id: provider_id.to_string(),
             model: model.to_string(),
             mode: mode.to_string(),
+            microphone: None,
             outcome: DictationOutcome::Failed,
             standby_hit: false,
             audio_duration_ms: 0.0,
@@ -417,6 +420,7 @@ impl DictationRecord {
             provider = %self.provider_id,
             model = %self.model,
             mode = %self.mode,
+            microphone = ?self.microphone,
             outcome = self.outcome.as_str(),
             standby_hit = self.standby_hit,
             audio_ms = self.audio_duration_ms,
@@ -541,6 +545,7 @@ mod tests {
         let path = dir.path().join(JSONL_FILE_NAME);
 
         let mut rec = DictationRecord::new(1, "gemini-live", "gemini-transcribe-live-1", "smart");
+        rec.microphone = Some("MacBook Pro Microphone".to_string());
         rec.outcome = DictationOutcome::Success;
         rec.audio_duration_ms = 3200.0;
         rec.mic_ready_ms = Some(15.2);
@@ -566,6 +571,7 @@ mod tests {
         let contents = fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
         assert_eq!(parsed["outcome"], "success");
+        assert_eq!(parsed["microphone"], "MacBook Pro Microphone");
         assert_eq!(parsed["standby_hit"], true);
         assert_eq!(parsed["stop_to_final_ms"], 222.5);
         assert_eq!(parsed["stop_to_paste_ms"], 250.5);
@@ -578,6 +584,7 @@ mod tests {
         let mut rec = DictationRecord::new(2, "gemini-live", "gemini-transcribe-live-1", "smart");
         rec.set_transcript("Secret note", false);
         let json = serde_json::to_value(&rec).unwrap();
+        assert!(json.get("microphone").is_none());
         assert!(json.get("transcript").is_none());
         assert_eq!(json["transcript_words"], 2);
     }
