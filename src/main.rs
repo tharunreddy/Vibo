@@ -1,5 +1,5 @@
 //! Vibo — Minimal native macOS dictation app with Cloud (Gemini Transcribe Live 1)
-//! and Local (Cohere Metal + Kapitsa) modes.
+//! and Local (Cohere Metal + Splash) modes.
 
 mod asr;
 mod audio;
@@ -100,6 +100,15 @@ fn main() {
     install_standard_edit_menu(mtm, &app);
 
     let ctrl = AppController::new(rt.handle().clone(), settings, log_guard);
+
+    let ctrl_should_term = Arc::clone(&ctrl);
+    let ctrl_will_term = Arc::clone(&ctrl);
+    macos::install_app_delegate_on_main(
+        mtm,
+        &app,
+        Arc::new(move || ctrl_should_term.handle_app_should_terminate()),
+        Arc::new(move || ctrl_will_term.ensure_sidecars_stopped_sync()),
+    );
 
     let ctrl_cancel = Arc::clone(&ctrl);
     overlay::init_on_main(mtm, Arc::new(move || ctrl_cancel.cancel_current()));

@@ -19,15 +19,15 @@ Switch engines anytime from the menu bar (**Engine** submenu). Smart Mode post-p
 | | Cloud Mode (Default) | Local Mode (Fully Offline) |
 | :--- | :--- | :--- |
 | **Speech Recognition** | **Gemini Transcribe Live 1** (`gemini-transcribe-live-1`) over pre-warmed WebSockets | **Cohere Transcribe 2.0 Nano** on Apple Silicon GPU via [`cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) |
-| **Text Polishing** | Built-in Gemini Smart Mode | Local [**Kapitsa**](https://github.com/nace-ai/kapitsa) LLM (`qwen3.6-35b-a3b` default) with customizable prompt |
-| **Median Stop → Paste** | **~299 ms** (~6.7 ms local overhead) | **~175 ms** (~36 ms ASR + ~135 ms LLM + ~4.6 ms overhead) |
-| **Memory Requirement** | **~31 MB RAM** (~44 MB RSS) — runs on any Mac | **Apple Silicon with ample RAM — 48 GB+ unified memory recommended** |
-| **macOS Requirement** | macOS 13.0+ (Apple Silicon or Intel) | macOS 26+ on Apple Silicon (Metal 4 tensor ops) |
+| **Text Polishing** | Built-in Gemini Smart Mode | Local [**Splash**](https://github.com/incoai/splash) LLM (`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M` default) with customizable prompt |
+| **Median Stop → Paste** | **~299 ms** (~6.7 ms local overhead) | **~175 ms** *(prior Kapitsa `qwen3.6-35b-a3b` baseline; see below)* |
+| **Memory Requirement** | **~31 MB RAM** (~44 MB RSS) — runs on any Mac | **Apple Silicon (M3+) with ample RAM — 48 GB+ unified memory recommended** |
+| **macOS Requirement** | macOS 13.0+ (Apple Silicon or Intel) | macOS 26.4+ on Apple Silicon M3+ (Metal 4 tensor ops + Splash) |
 | **Languages & Vocabulary** | Auto-detects 88 languages + up to 1,000 custom vocabulary words | 14 languages (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or `auto`) + structured custom vocabulary (`word`, `misspellings`, `description`) injected via `{{vocabulary}}` |
 | **Privacy / Network** | Streams audio to Gemini Live API | 100% on-device — zero audio or text leaves your Mac |
 
 > [!IMPORTANT]
-> **Local Mode RAM Requirement (48 GB+ Recommended):** Local Mode can only run reliably if your MacBook has enough unified memory — **preferably 48 GB or more**. It keeps both **Cohere Transcribe 2.0 Nano** (~464 MB `q8`/`q8` on Metal GPU) and the local **Kapitsa** post-processing model (`qwen3.6-35b-a3b`, ~21.9 GB in unified memory) resident alongside macOS and your everyday apps. If your Mac has less RAM (e.g., 16–24 GB), use **Cloud Mode** instead (~31 MB RAM). Switching back to Cloud Mode or quitting Vibo immediately releases all local GPU/unified memory.
+> **Local Mode RAM Requirement (48 GB+ Recommended):** Local Mode can only run reliably if your MacBook has enough unified memory — **preferably 48 GB or more**. It keeps both **Cohere Transcribe 2.0 Nano** (~464 MB `q8`/`q8` on Metal GPU) and the local **Splash** post-processing model (`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`, ~24 GB download) resident alongside macOS and your everyday apps. If your Mac has less RAM (e.g., 16–24 GB), use **Cloud Mode** instead (~31 MB RAM). Switching back to Cloud Mode or quitting Vibo immediately releases all local GPU/unified memory.
 
 ---
 
@@ -42,9 +42,9 @@ Switch engines anytime from the menu bar (**Engine** submenu). Smart Mode post-p
 - A **Google Gemini API key** with access to `gemini-transcribe-live-1` ([how to create a Gemini API key](https://aistudio.google.com/docs/api-key))
 
 ### Local Mode
-- **Apple Silicon MacBook / Mac with enough RAM (preferably 48 GB+ unified memory)**
-- **macOS 26+** with Swift 6+ (`cohere-metal` uses Metal 4 tensor ops)
-- [**Homebrew**](https://brew.sh) and `python3` (Vibo automatically installs [**Kapitsa**](https://github.com/nace-ai/kapitsa), pulls the default LLM model, and exports the Cohere Transcribe 2.0 Nano Metal weights the first time you select Local Mode)
+- **Apple Silicon M3 or newer** with ample RAM (preferably 48 GB+ unified memory)
+- **macOS 26.4+** with Swift 6+ (`cohere-metal` uses Metal 4 tensor ops; Splash requires M3+ and macOS 26.4+)
+- [**Homebrew**](https://brew.sh) and `python3` (Vibo automatically installs [**Splash**](https://github.com/incoai/splash), downloads and prepares the default LLM model on first start, and exports the Cohere Transcribe 2.0 Nano Metal weights the first time you select Local Mode)
 
 ---
 
@@ -70,13 +70,13 @@ This builds the Rust release binary (and on Apple Silicon, the bundled `vibo-coh
 > [!TIP]
 > **Google AI Pro subscribers** receive **$10/month** in Google Cloud & Gemini API credits through the [Google Developer Program](https://developers.google.com/program), which apply to your paid Gemini API key. See [how to claim monthly AI plan credits in Google AI Studio](https://aistudio.google.com/docs/google-ai-plans#claim-api-credits).
 
-#### Option B: Local Mode (Requires Apple Silicon + Preferably 48 GB+ RAM)
-1. Click the **Vibo** icon in the menu bar and select **Engine → Local — Cohere Metal + Kapitsa**.
+#### Option B: Local Mode (Requires Apple Silicon M3+ & macOS 26.4+, Preferably 48 GB+ RAM)
+1. Click the **Vibo** icon in the menu bar and select **Engine → Local — Cohere Metal + Splash**.
 2. On first use, Vibo automatically handles the entire setup in the background (progress is shown in the menu bar, and switching back to Cloud Mode cancels it cleanly):
    - Exports **Cohere Transcribe 2.0 Nano** Metal weights (~464 MB pre-quantized `q8`/`q8` to `~/.cache/cohere-metal/nano`) from the pinned `cohere-metal` revision.
-   - Installs **Kapitsa** via Homebrew (`brew install nace-ai/tap/kapitsa`) if not already installed.
-   - Downloads the default post-processing model (`qwen3.6-35b-a3b`) if not already present.
-   - Reuses an already-running Kapitsa server on port `13122` when compatible, or manages its own sidecar with clean teardown on mode switch or quit.
+   - Installs **Splash** via Homebrew (`brew install incoai/tap/splash`) if not already installed.
+   - Starts **Splash** with the default recommended model (`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`, ~24 GB download), which downloads, prepares, and warms the weights on first run.
+   - Reuses an already-running Splash server on port `8000` when compatible, or manages its own sidecar with clean teardown on mode switch or quit.
 
 ### 3. Grant Permissions
 
@@ -98,8 +98,8 @@ Focus any text field and use **`Right ⌥ + Right ⌘`** (default):
 
 ### Dual-Engine Architecture
 - **Pre-Warmed Cloud WebSockets** — Maintains a **Standby Pool** for `gemini-transcribe-live-1` with 45 s overlapped socket rotation and 20 s keepalive pings, manual VAD (`activityStart` / `activityEnd`), up to 1,000 custom vocabulary phrases, and automatic 88-language detection.
-- **Native Metal 4 Local Pipeline** — Streams raw 16 kHz `f32` PCM to the resident `vibo-cohere-helper` process over stdin/stdout with GPU clock keep-warm while recording, then polishes the clean transcript through local Kapitsa over pooled loopback HTTP.
-- **Editable Local Post-Processing** — Includes a native **Post-Processing Prompt…** dialog (with **Reset to Default** and fixed `<transcript>…</transcript>` framing) and a **Kapitsa Model** menu bar selector.
+- **Native Metal 4 Local Pipeline** — Streams raw 16 kHz `f32` PCM to the resident `vibo-cohere-helper` process over stdin/stdout with GPU clock keep-warm while recording, then polishes the clean transcript through local Splash over pooled loopback HTTP.
+- **Editable Local Post-Processing** — Includes a native **Post-Processing Prompt…** dialog (with **Reset to Default** and fixed `<transcript>…</transcript>` framing). The Splash model ID stays hidden in the UI and can be overridden via `local_splash_model` in `settings.json`.
 
 ### Native macOS Experience (Zero WebView)
 - **Menu Bar Accessory App (`LSUIElement`)** — Dynamic vector status icon: idle sparkle, coral-red listening indicator, cyan-to-violet polishing sparkle, and amber attention badge.
@@ -125,9 +125,9 @@ Focus any text field and use **`Right ⌥ + Right ⌘`** (default):
 
 Live per-run latency is always shown in the Vibo menu bar and recorded in `~/Library/Logs/Vibo/transcriptions.jsonl`.
 
-#### Local Mode (`cohere-metal` `q8`/`q8` + Kapitsa `qwen3.6-35b-a3b`)
+#### Local Mode (Historical Baseline: `cohere-metal` `q8`/`q8` + prior Kapitsa `qwen3.6-35b-a3b` backend)
 
-Measured across 19 warm real-world dictation sessions on Apple Silicon (`v1.2.0`, 0.8–16.8 s clips, after one-time model load and first prompt prefill):
+Measured across 19 warm real-world dictation sessions on Apple Silicon (`v1.2.0`, 0.8–16.8 s clips, after one-time model load and first prompt prefill — not yet re-measured on Splash + `Qwen3.6-35B-A3B`):
 
 | Stage | Metric | Median (p50) | p90 | Range (min–max) | What it measures |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -170,17 +170,17 @@ Most options can be configured directly from the menu bar; advanced options can 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `engine` | `string` | `"cloud"` | Active dictation engine: `"cloud"` (Gemini Live) or `"local"` (Cohere Metal + Kapitsa). |
+| `engine` | `string` | `"cloud"` | Active dictation engine: `"cloud"` (Gemini Live) or `"local"` (Cohere Metal + Splash). |
 | `gemini_api_key` | `string` | `""` | Gemini API key (falls back to `$GEMINI_API_KEY` if empty). Also supports `auth_tokens/...` ephemeral tokens. |
 | `gemini_live_endpoint` | `string` | `wss://generativelanguage.googleapis.com/.../BidiGenerateContent` | Custom `ws://` or `wss://` Gemini Live endpoint URL. |
 | `language_codes` | `string[]` | `[]` | Optional BCP-47 language hints for Cloud Mode (e.g. `["en-US"]`). Empty enables automatic 88-language detection. |
-| `custom_vocabulary` | `object[]` | `[]` | Up to 1,000 structured entries `{"word": "Kapitsa", "misspellings": ["Capitsa"], "description": "Local MLX LLM server"}` (also accepts legacy plain strings). Cloud Mode biases Gemini Live on `word`; Local Mode expands all 3 fields at `{{vocabulary}}` in `post_process_prompt`. |
+| `custom_vocabulary` | `object[]` | `[]` | Up to 1,000 structured entries `{"word": "Splash", "misspellings": ["Splat"], "description": "Local Metal LLM server"}` (also accepts legacy plain strings). Cloud Mode biases Gemini Live on `word`; Local Mode expands all 3 fields at `{{vocabulary}}` in `post_process_prompt`. |
 | `local_asr_model_dir` | `string` | `""` | Exported `cohere-metal` model directory. Empty uses `$COHERE_METAL_DIR` or `~/.cache/cohere-metal/nano`. |
 | `local_asr_language` | `string` | `"en"` | Cohere Transcribe 2.0 Nano language (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or `auto`). |
-| `local_kapitsa_port` | `number` | `13122` | Loopback port for local Kapitsa server (shared with Handy to reuse an already-loaded model). |
-| `local_kapitsa_base_url` | `string` | `""` | Optional custom OpenAI-compatible base URL. Empty uses `http://127.0.0.1:<local_kapitsa_port>/v1`. |
-| `local_kapitsa_model` | `string` | `"qwen3.6-35b-a3b"` | Kapitsa model ID used for local post-processing. |
-| `post_process_prompt` | `string` | *(Handy Optimized 200T + `{{vocabulary}}`)* | System prompt sent to Kapitsa for local post-processing (editable from the menu bar). Include `{{vocabulary}}` where custom vocabulary entries should be injected (omitted cleanly when empty). |
+| `local_splash_port` | `number` | `8000` | Loopback port for local Splash server (matches Splash's default to reuse an already-loaded model). |
+| `local_splash_base_url` | `string` | `""` | Optional custom OpenAI-compatible base URL. Empty uses `http://127.0.0.1:<local_splash_port>/v1`. |
+| `local_splash_model` | `string` | `"unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M"` | Splash model ID used for local post-processing (legacy `local_kapitsa_*` keys in `settings.json` are ignored in favor of Splash defaults). |
+| `post_process_prompt` | `string` | *(Handy Optimized 200T + `{{vocabulary}}`)* | System prompt sent to Splash for local post-processing (editable from the menu bar). Include `{{vocabulary}}` where custom vocabulary entries should be injected (omitted cleanly when empty). |
 | `shortcut` | `string` | `"option_right+command_right"` | `handy-keys` binding string (e.g. `"option+space"`, `"option_right"`, `"command_right"`). |
 | `shortcut_activation` | `string` | `"hold_or_toggle"` | `"hold_or_toggle"`, `"push_to_talk"`, or `"toggle"`. |
 | `hold_threshold_ms` | `number` | `300` | Hold duration (ms) distinguishing hold vs. tap in `hold_or_toggle` mode. |
@@ -234,7 +234,7 @@ Vibo's Local Mode and architecture build on outstanding open-source work:
 
 - **[`cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal)** by **[Bradley Farquharson](https://github.com/BradleyFarquharson)** (MIT License) — hand-written Metal 4 GPU kernels and Swift engine powering Vibo's local Cohere Transcribe 2.0 Nano ASR.
 - **[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)** by **Cohere Labs** (Apache 2.0) — the speech recognition model behind Local Mode.
-- **[Kapitsa](https://github.com/nace-ai/kapitsa)** by **[Nace AI](https://github.com/nace-ai)** (Apache 2.0) — fast local Apple Silicon LLM inference server powering Vibo's local transcript post-processing.
+- **[Splash](https://github.com/incoai/splash)** by **[Inco AI](https://inco.ai)** (Apache 2.0) — fast local Apple Silicon LLM inference server powering Vibo's local transcript post-processing.
 - **[Handy](https://github.com/cjpais/Handy)** — `handy-keys` global shortcut library and local sidecar/post-processing design inspiration.
 
 ---

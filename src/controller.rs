@@ -8,8 +8,8 @@ use crate::audio::capture::{ActiveCapture, TARGET_SAMPLE_RATE};
 use crate::audio::sound::{self, ChimeKind};
 use crate::hotkeys::{self, HotkeyAction, HotkeyService};
 use crate::local::cohere_helper::CohereHelperManager;
-use crate::local::kapitsa::KapitsaManager;
 use crate::local::setup::{LocalSetupManager, SetupEvent, SetupStatus};
+use crate::local::splash::SplashManager;
 use crate::macos::{autostart, overlay, permissions, tray};
 use crate::paste;
 use crate::secure_input;
@@ -53,7 +53,6 @@ struct State {
     toggled_on: bool,
     last_transcript: Option<String>,
     secure_input_active: bool,
-    kapitsa_models: Vec<String>,
 }
 
 pub struct AppController {
@@ -65,6 +64,8 @@ pub struct AppController {
     monitor_notify: tokio::sync::Notify,
     warm_epoch: AtomicU64,
     shutting_down: AtomicBool,
+    ready_to_terminate: Arc<AtomicBool>,
+    reply_with_delegate: Arc<AtomicBool>,
 }
 
 impl AppController {
@@ -82,6 +83,8 @@ impl AppController {
             monitor_notify: tokio::sync::Notify::new(),
             warm_epoch: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
+            ready_to_terminate: Arc::new(AtomicBool::new(false)),
+            reply_with_delegate: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -90,10 +93,10 @@ impl AppController {
         let s = self.settings_snapshot();
         autostart::set_launch_at_login(s.launch_at_login);
 
-        // Reap any Kapitsa server left orphaned by a prior crash or force-kill, and warm the
+        // Reap any Splash server left orphaned by a prior crash or force-kill, and warm the
         // word-count cache off the macOS main thread.
         self.rt.spawn_blocking(|| {
-            KapitsaManager::global().reap_orphan_blocking(None);
+            SplashManager::global().reap_orphan_blocking(None);
             telemetry::refresh_word_stats_blocking();
         });
 
@@ -148,8 +151,55 @@ impl AppController {
     /// Gracefully cancels any active dictation, releases sidecar GPU/unified memory off the
     /// main thread, and terminates the `NSApplication` run loop.
     pub fn shutdown_and_terminate(self: &Arc<Self>) {
-        if self.shutting_down.swap(true, Ordering::AcqRel) {
+        self.begin_shutdown(false);
+    }
+
+    /// Hook for `NSApplicationDelegate::applicationShouldTerminate:`.
+    /// Returns `true` when teardown has already completed (allowing immediate exit), or `false`
+    /// after kicking off off-main-thread cleanup that calls `replyToApplicationShouldTerminate:`.
+    pub fn handle_app_should_terminate(self: &Arc<Self>) -> bool {
+        if self.ready_to_terminate.load(Ordering::Acquire) {
+            return true;
+        }
+        self.reply_with_delegate.store(true, Ordering::Release);
+        self.begin_shutdown(true);
+        self.ready_to_terminate.load(Ordering::Acquire)
+    }
+
+    /// Synchronous safety belt for `NSApplicationDelegate::applicationWillTerminate:`.
+    pub fn ensure_sidecars_stopped_sync(self: &Arc<Self>) {
+        if self.ready_to_terminate.load(Ordering::Acquire) {
             return;
+        }
+        self.shutting_down.store(true, Ordering::Release);
+        self.warm_epoch.fetch_add(1, Ordering::AcqRel);
+        self.cancel_current_inner(false);
+        crate::asr::gemini_live::clear_standby();
+        let _ = self
+            .hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        LocalSetupManager::global().cancel();
+        CohereHelperManager::global().shutdown();
+        SplashManager::global().shutdown();
+        let _ = self
+            .log_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.ready_to_terminate.store(true, Ordering::Release);
+    }
+
+    fn begin_shutdown(self: &Arc<Self>, from_delegate: bool) {
+        if self.shutting_down.swap(true, Ordering::AcqRel) {
+            if from_delegate {
+                self.reply_with_delegate.store(true, Ordering::Release);
+            }
+            return;
+        }
+        if from_delegate {
+            self.reply_with_delegate.store(true, Ordering::Release);
         }
         self.warm_epoch.fetch_add(1, Ordering::AcqRel);
         self.cancel_current_inner(false);
@@ -161,26 +211,43 @@ impl AppController {
             .take();
 
         // Shut down local sidecars off the macOS main thread so the UI doesn't freeze while
-        // waiting for Kapitsa/Cohere to exit cleanly, then flush logs and terminate NSApplication.
+        // waiting for Splash/Cohere to exit cleanly, then flush logs and finish termination.
         let log_guard = self
             .log_guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        std::thread::Builder::new()
-            .name("vibo-shutdown".to_string())
-            .spawn(move || {
-                LocalSetupManager::global().cancel();
-                CohereHelperManager::global().shutdown();
-                KapitsaManager::global().shutdown();
-                drop(log_guard);
-                DispatchQueue::main().exec_async(|| {
-                    if let Some(mtm) = MainThreadMarker::new() {
-                        NSApplication::sharedApplication(mtm).terminate(None);
+        let ready = Arc::clone(&self.ready_to_terminate);
+        let reply_with_delegate = Arc::clone(&self.reply_with_delegate);
+        let finish_teardown = move || {
+            LocalSetupManager::global().cancel();
+            CohereHelperManager::global().shutdown();
+            SplashManager::global().shutdown();
+            drop(log_guard);
+            ready.store(true, Ordering::Release);
+            let use_delegate = reply_with_delegate.load(Ordering::Acquire);
+            DispatchQueue::main().exec_async(move || {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let app = NSApplication::sharedApplication(mtm);
+                    if use_delegate {
+                        app.replyToApplicationShouldTerminate(true);
+                    } else {
+                        app.terminate(None);
                     }
-                });
-            })
-            .ok();
+                }
+            });
+        };
+
+        if std::thread::Builder::new()
+            .name("vibo-shutdown".to_string())
+            .spawn(finish_teardown)
+            .is_err()
+        {
+            LocalSetupManager::global().cancel();
+            CohereHelperManager::global().shutdown();
+            SplashManager::global().shutdown();
+            self.ready_to_terminate.store(true, Ordering::Release);
+        }
     }
 
     pub fn settings_snapshot(&self) -> Settings {
@@ -225,7 +292,7 @@ impl AppController {
                     let _ = tokio::task::spawn_blocking(|| {
                         LocalSetupManager::global().cancel();
                         CohereHelperManager::global().shutdown();
-                        KapitsaManager::global().shutdown();
+                        SplashManager::global().shutdown();
                     })
                     .await;
                     if ctrl.warm_epoch.load(Ordering::Acquire) != epoch {
@@ -249,13 +316,12 @@ impl AppController {
                     }
                     provider.warm();
                 });
-                self.refresh_kapitsa_models_async();
             }
         }
     }
 
     /// Checks Local Mode prerequisites and automatically downloads/installs any missing
-    /// components (Cohere Metal weights, Kapitsa server, and Kapitsa LLM weights) in the
+    /// components (Cohere Metal weights, Splash server, and Splash LLM weights) in the
     /// background, then warms Local Mode as soon as everything is ready.
     fn ensure_local_setup(self: &Arc<Self>, already_ready_notice: Option<String>) {
         crate::asr::gemini_live::clear_standby();
@@ -266,16 +332,21 @@ impl AppController {
 
         let ctrl = Arc::clone(self);
         self.rt.spawn(async move {
-            let kapitsa_running_with_model = if s.uses_managed_kapitsa() {
-                let target = s.effective_kapitsa_model();
-                KapitsaManager::fetch_running_models(s.effective_kapitsa_port())
-                    .await
-                    .is_some_and(|running| {
-                        !running.is_empty()
-                            && running
-                                .iter()
-                                .any(|m| KapitsaManager::model_matches(m, target))
-                    })
+            let splash_running_with_model = if s.uses_managed_splash() {
+                let port = s.effective_splash_port();
+                let target = s.effective_splash_model();
+                if SplashManager::is_healthy(port).await {
+                    SplashManager::fetch_running_models(port)
+                        .await
+                        .is_some_and(|running| {
+                            !running.is_empty()
+                                && running
+                                    .iter()
+                                    .any(|m| SplashManager::model_matches(m, target))
+                        })
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -285,7 +356,7 @@ impl AppController {
             let ctrl_cb = Arc::clone(&ctrl);
             let started = LocalSetupManager::global().start_if_needed(
                 s,
-                kapitsa_running_with_model,
+                splash_running_with_model,
                 Arc::new(move |event| match event {
                     SetupEvent::AlreadyReady => {
                         if ctrl_cb.settings_snapshot().engine == DictationEngine::Local {
@@ -347,30 +418,6 @@ impl AppController {
                 );
             }
             ctrl.refresh_tray();
-        });
-    }
-
-    fn refresh_kapitsa_models_async(self: &Arc<Self>) {
-        let s = self.settings_snapshot();
-        let base_url = s.effective_kapitsa_base_url();
-        let managed_local = s.uses_managed_kapitsa();
-        let configured = s.effective_kapitsa_model().to_string();
-        let ctrl = Arc::clone(self);
-        self.rt.spawn(async move {
-            let discovered =
-                KapitsaManager::list_available_models(&base_url, managed_local, &configured).await;
-            let changed = {
-                let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.kapitsa_models != discovered {
-                    st.kapitsa_models = discovered.clone();
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                tray::update_kapitsa_models(discovered, configured);
-            }
         });
     }
 
@@ -466,7 +513,7 @@ impl AppController {
     pub fn refresh_tray(&self) {
         let s = self.settings_snapshot();
         let perms = permissions::snapshot();
-        let (icon_state, has_last, sec_active, mut kapitsa_models) = {
+        let (icon_state, has_last, sec_active) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let icon_state = if st.recording.is_some() {
                 tray::TrayIconState::Listening
@@ -479,12 +526,8 @@ impl AppController {
                 icon_state,
                 st.last_transcript.is_some(),
                 st.secure_input_active,
-                st.kapitsa_models.clone(),
             )
         };
-        if kapitsa_models.is_empty() {
-            kapitsa_models.push(s.effective_kapitsa_model().to_string());
-        }
         let secure_input_warning = sec_active && !hotkeys::is_modifier_only_shortcut(&s.shortcut);
         let api_key_missing =
             s.engine == DictationEngine::Cloud && s.effective_api_key().is_empty();
@@ -508,7 +551,6 @@ impl AppController {
             api_key_missing,
             local_warning,
             local_setup_status,
-            kapitsa_models,
         });
     }
 
@@ -1264,23 +1306,6 @@ impl AppController {
                     overlay::show_notice(notice, overlay::NoticeKind::Warning, s.overlay_position);
                 });
             }
-            tray::TrayAction::SelectKapitsaModel(model) => {
-                let trimmed = model.trim().to_string();
-                if trimmed.is_empty() {
-                    return;
-                }
-                LocalSetupManager::global().cancel();
-                let s = self.update_settings(|s| s.local_kapitsa_model = trimmed.clone());
-                if s.engine == DictationEngine::Local {
-                    self.ensure_local_setup(Some(format!("Kapitsa model: {trimmed}")));
-                } else {
-                    self.warm_asr();
-                }
-                self.refresh_tray();
-            }
-            tray::TrayAction::RefreshKapitsaModels => {
-                self.refresh_kapitsa_models_async();
-            }
             tray::TrayAction::RetryLocalSetup => {
                 LocalSetupManager::global().cancel();
                 self.ensure_local_setup(Some("Local Mode ready".into()));
@@ -1481,26 +1506,30 @@ fn short_error_label(err: &str) -> String {
         "Invalid Gemini API Key".into()
     } else if lower.contains("macos 26") {
         "Local Mode requires macOS 26+".into()
+    } else if lower.contains("apple m3") {
+        "Splash requires Apple M3 or newer".into()
+    } else if lower.contains("macos 26.4") {
+        "Splash requires macOS 26.4+".into()
     } else if lower.contains("apple silicon") {
         "Local Mode requires Apple Silicon".into()
     } else if lower.contains("homebrew") {
-        "Install Homebrew (brew.sh) for Kapitsa".into()
+        "Install Homebrew (brew.sh) for Splash".into()
     } else if lower.contains("python") {
         "Python 3 required for Cohere setup".into()
     } else if lower.contains("cohere") && (lower.contains("not found") || lower.contains("missing"))
     {
         "Cohere model or helper missing".into()
-    } else if lower.contains("kapitsa") && lower.contains("not found") {
-        "Kapitsa binary not found".into()
+    } else if lower.contains("splash") && lower.contains("not found") {
+        "Splash binary not found".into()
     } else if lower.contains("timed out") {
-        if lower.contains("kapitsa") {
-            "Kapitsa timed out".into()
+        if lower.contains("splash") {
+            "Splash timed out".into()
         } else {
             "Transcription timed out".into()
         }
     } else if lower.contains("connect") || lower.contains("dns") || lower.contains("network") {
-        if lower.contains("kapitsa") {
-            "Unable to reach Kapitsa".into()
+        if lower.contains("splash") {
+            "Unable to reach Splash".into()
         } else {
             "Unable to reach Gemini Live".into()
         }

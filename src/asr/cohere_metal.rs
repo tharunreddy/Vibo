@@ -1,17 +1,17 @@
 //! Local Apple Silicon ASR provider backed by `BradleyFarquharson/cohere-metal`
-//! (Cohere Transcribe 2.0 Nano) followed by Kapitsa LLM post-processing.
+//! (Cohere Transcribe 2.0 Nano) followed by Splash LLM post-processing.
 //!
 //! Architecture:
 //! - Delegates raw 16 kHz `f32` PCM IPC and GPU keep-warm to [`CohereHelperManager`].
-//! - Pipes the clean Cohere transcript into local Kapitsa (or a custom OpenAI-compatible
-//!   endpoint when `local_kapitsa_base_url` is configured) with the user's rendered system
+//! - Pipes the clean Cohere transcript into local Splash (or a custom OpenAI-compatible
+//!   endpoint when `local_splash_base_url` is configured) with the user's rendered system
 //!   prompt (expanding `{{vocabulary}}` when present) and fixed `<transcript>...</transcript>`
 //!   user framing, falling back to the raw Cohere transcript if post-processing fails or times out.
 
 use crate::asr::{AsrProvider, AsrResult, AsrSession, AsrTimings, TextCallback};
 use crate::local::cohere_helper::{self, CohereHelperManager};
-use crate::local::kapitsa::KapitsaManager;
 use crate::local::post_process::{self, PostProcessError};
+use crate::local::splash::SplashManager;
 use crate::settings::{self, Settings};
 use crate::telemetry;
 use std::future::Future;
@@ -23,18 +23,18 @@ use std::time::{Duration, Instant};
 
 pub const COHERE_MODEL_NAME: &str = "cohere-transcribe-2.0-nano";
 const COHERE_DECODE_MODE: &str = "clean";
-const KAPITSA_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const SPLASH_READY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Concrete [`AsrProvider`] backed by local Cohere Transcribe 2.0 Nano (`cohere-metal`)
-/// + local Kapitsa (or custom OpenAI-compatible) LLM post-processing (always Smart Mode).
+/// + local Splash (or custom OpenAI-compatible) LLM post-processing (always Smart Mode).
 #[derive(Clone, Debug)]
 pub struct CohereMetalProvider {
     model_dir: PathBuf,
     language: String,
-    uses_managed_kapitsa: bool,
-    kapitsa_port: u16,
-    kapitsa_base_url: String,
-    kapitsa_model: String,
+    uses_managed_splash: bool,
+    splash_port: u16,
+    splash_base_url: String,
+    splash_model: String,
     post_process_prompt: String,
 }
 
@@ -43,10 +43,10 @@ impl CohereMetalProvider {
         Self {
             model_dir: settings.effective_local_asr_model_dir(),
             language: settings.effective_local_asr_language().to_string(),
-            uses_managed_kapitsa: settings.uses_managed_kapitsa(),
-            kapitsa_port: settings.effective_kapitsa_port(),
-            kapitsa_base_url: settings.effective_kapitsa_base_url(),
-            kapitsa_model: settings.effective_kapitsa_model().to_string(),
+            uses_managed_splash: settings.uses_managed_splash(),
+            splash_port: settings.effective_splash_port(),
+            splash_base_url: settings.effective_splash_base_url(),
+            splash_model: settings.effective_splash_model().to_string(),
             post_process_prompt: settings.render_post_process_prompt(),
         }
     }
@@ -87,8 +87,8 @@ impl AsrProvider for CohereMetalProvider {
             Some("Cohere Metal helper missing".to_string())
         } else if !settings::cohere_model_dir_is_ready(&self.model_dir) {
             Some("Cohere Metal weights not downloaded".to_string())
-        } else if self.uses_managed_kapitsa && KapitsaManager::find_kapitsa_binary().is_none() {
-            Some("Kapitsa server not installed".to_string())
+        } else if self.uses_managed_splash && SplashManager::find_splash_binary().is_none() {
+            Some("Splash server not installed".to_string())
         } else {
             None
         }
@@ -105,17 +105,17 @@ impl AsrProvider for CohereMetalProvider {
         // Spin up Apple Silicon GPU clocks while the user speaks.
         helper.keep_warm_start();
 
-        // Confirm managed Kapitsa is alive in the background while the user speaks so the
+        // Confirm managed Splash is alive in the background while the user speaks so the
         // stop-to-paste critical path can POST /v1/chat/completions directly without a serial
         // GET /v1/models health round-trip.
-        if self.uses_managed_kapitsa
+        if self.uses_managed_splash
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let port = self.kapitsa_port;
-            let model = self.kapitsa_model.clone();
+            let port = self.splash_port;
+            let model = self.splash_model.clone();
             handle.spawn(async move {
-                if let Err(err) = KapitsaManager::global().ensure_running(port, &model).await {
-                    tracing::debug!(error = %err, "Background Kapitsa check during recording failed");
+                if let Err(err) = SplashManager::global().ensure_running(port, &model).await {
+                    tracing::debug!(error = %err, "Background Splash check during recording failed");
                 }
             });
         }
@@ -124,10 +124,10 @@ impl AsrProvider for CohereMetalProvider {
             helper,
             model_dir: self.model_dir.clone(),
             language: self.language.clone(),
-            uses_managed_kapitsa: self.uses_managed_kapitsa,
-            kapitsa_port: self.kapitsa_port,
-            kapitsa_base_url: self.kapitsa_base_url.clone(),
-            kapitsa_model: self.kapitsa_model.clone(),
+            uses_managed_splash: self.uses_managed_splash,
+            splash_port: self.splash_port,
+            splash_base_url: self.splash_base_url.clone(),
+            splash_model: self.splash_model.clone(),
             post_process_prompt: self.post_process_prompt.clone(),
             pcm: Mutex::new(Vec::with_capacity(16_000 * 15)),
             pcm_capped_logged: AtomicBool::new(false),
@@ -141,15 +141,15 @@ impl AsrProvider for CohereMetalProvider {
         {
             CohereHelperManager::global().warm(self.model_dir.clone());
         }
-        if !self.uses_managed_kapitsa {
+        if !self.uses_managed_splash {
             return;
         }
-        let port = self.kapitsa_port;
-        let model = self.kapitsa_model.clone();
+        let port = self.splash_port;
+        let model = self.splash_model.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Err(err) = KapitsaManager::global().ensure_running(port, &model).await {
-                    tracing::warn!(error = %err, "Failed to warm Kapitsa server");
+                if let Err(err) = SplashManager::global().ensure_running(port, &model).await {
+                    tracing::warn!(error = %err, "Failed to warm Splash server");
                 }
             });
         }
@@ -157,24 +157,24 @@ impl AsrProvider for CohereMetalProvider {
 
     fn clear_warm(&self) {
         CohereHelperManager::global().shutdown();
-        KapitsaManager::global().shutdown();
+        SplashManager::global().shutdown();
     }
 
     fn test_connection(&self) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + '_>> {
         let model_dir = self.model_dir.clone();
-        let uses_managed_kapitsa = self.uses_managed_kapitsa;
-        let port = self.kapitsa_port;
-        let base_url = self.kapitsa_base_url.clone();
-        let model = self.kapitsa_model.clone();
+        let uses_managed_splash = self.uses_managed_splash;
+        let port = self.splash_port;
+        let base_url = self.splash_base_url.clone();
+        let model = self.splash_model.clone();
         Box::pin(async move {
             let started = Instant::now();
             CohereHelperManager::global().load(model_dir).await?;
-            if uses_managed_kapitsa {
-                KapitsaManager::global()
-                    .ensure_ready(port, &model, KAPITSA_READY_TIMEOUT)
+            if uses_managed_splash {
+                SplashManager::global()
+                    .ensure_ready(port, &model, SPLASH_READY_TIMEOUT)
                     .await?;
-            } else if !KapitsaManager::is_endpoint_healthy(&base_url).await {
-                return Err(format!("Custom Kapitsa endpoint unreachable: {base_url}"));
+            } else if !SplashManager::is_endpoint_healthy(&base_url).await {
+                return Err(format!("Custom Splash endpoint unreachable: {base_url}"));
             }
             Ok(started.elapsed().as_millis() as u64)
         })
@@ -185,10 +185,10 @@ struct CohereMetalSession {
     helper: Arc<CohereHelperManager>,
     model_dir: PathBuf,
     language: String,
-    uses_managed_kapitsa: bool,
-    kapitsa_port: u16,
-    kapitsa_base_url: String,
-    kapitsa_model: String,
+    uses_managed_splash: bool,
+    splash_port: u16,
+    splash_base_url: String,
+    splash_model: String,
     post_process_prompt: String,
     pcm: Mutex<Vec<f32>>,
     pcm_capped_logged: AtomicBool,
@@ -277,12 +277,12 @@ impl AsrSession for CohereMetalSession {
             }
 
             // Always run post-processing in Local Mode (Smart Mode is always on).
-            // Fast path: POST directly to Kapitsa without a serial GET /v1/models round-trip on
+            // Fast path: POST directly to Splash without a serial GET /v1/models round-trip on
             // the critical path. Only if transport fails (e.g. sidecar crashed or still starting)
-            // and Kapitsa is Vibo-managed do we run `ensure_ready()` and retry once.
+            // and Splash is Vibo-managed do we run `ensure_ready()` and retry once.
             let first_attempt = post_process::post_process_checked(
-                &self.kapitsa_base_url,
-                &self.kapitsa_model,
+                &self.splash_base_url,
+                &self.splash_model,
                 &self.post_process_prompt,
                 &raw_text,
             )
@@ -292,24 +292,20 @@ impl AsrSession for CohereMetalSession {
                 Ok(polished) => (
                     polished.text,
                     Some(polished.duration_ms),
-                    Some(self.kapitsa_model.clone()),
+                    Some(self.splash_model.clone()),
                 ),
-                Err(PostProcessError::Transport(first_err)) if self.uses_managed_kapitsa => {
+                Err(PostProcessError::Transport(first_err)) if self.uses_managed_splash => {
                     tracing::debug!(
                         error = %first_err,
-                        "Kapitsa fast-path POST failed; verifying managed sidecar and retrying once"
+                        "Splash fast-path POST failed; verifying managed sidecar and retrying once"
                     );
-                    match KapitsaManager::global()
-                        .ensure_ready(
-                            self.kapitsa_port,
-                            &self.kapitsa_model,
-                            KAPITSA_READY_TIMEOUT,
-                        )
+                    match SplashManager::global()
+                        .ensure_ready(self.splash_port, &self.splash_model, SPLASH_READY_TIMEOUT)
                         .await
                     {
                         Ok(()) => match post_process::post_process_checked(
-                            &self.kapitsa_base_url,
-                            &self.kapitsa_model,
+                            &self.splash_base_url,
+                            &self.splash_model,
                             &self.post_process_prompt,
                             &raw_text,
                         )
@@ -318,12 +314,12 @@ impl AsrSession for CohereMetalSession {
                             Ok(polished) => (
                                 polished.text,
                                 Some(polished.duration_ms),
-                                Some(self.kapitsa_model.clone()),
+                                Some(self.splash_model.clone()),
                             ),
                             Err(err) => {
                                 tracing::warn!(
                                     error = %err.into_message(),
-                                    "Kapitsa post-processing retry failed; falling back to raw Cohere transcript"
+                                    "Splash post-processing retry failed; falling back to raw Cohere transcript"
                                 );
                                 (raw_text, None, None)
                             }
@@ -331,7 +327,7 @@ impl AsrSession for CohereMetalSession {
                         Err(err) => {
                             tracing::warn!(
                                 error = %err,
-                                "Kapitsa server unavailable; falling back to raw Cohere transcript"
+                                "Splash server unavailable; falling back to raw Cohere transcript"
                             );
                             (raw_text, None, None)
                         }
@@ -340,7 +336,7 @@ impl AsrSession for CohereMetalSession {
                 Err(err) => {
                     tracing::warn!(
                         error = %err.into_message(),
-                        "Kapitsa post-processing failed; falling back to raw Cohere transcript"
+                        "Splash post-processing failed; falling back to raw Cohere transcript"
                     );
                     (raw_text, None, None)
                 }
@@ -430,7 +426,7 @@ while True:
     }
 
     #[tokio::test]
-    async fn custom_base_url_post_processes_without_managed_kapitsa() {
+    async fn custom_base_url_post_processes_without_managed_splash() {
         let (_dir, model_dir, helper) = make_mock_cohere_env();
         let body = serde_json::json!({
             "choices": [{
@@ -445,10 +441,10 @@ while True:
             helper: Arc::clone(&helper),
             model_dir,
             language: "en".into(),
-            uses_managed_kapitsa: false,
-            kapitsa_port: 1, // unused when uses_managed_kapitsa is false
-            kapitsa_base_url: base_url,
-            kapitsa_model: "custom-model".into(),
+            uses_managed_splash: false,
+            splash_port: 1, // unused when uses_managed_splash is false
+            splash_base_url: base_url,
+            splash_model: "custom-model".into(),
             post_process_prompt: "Polish.".into(),
             pcm: Mutex::new(vec![0.1, 0.2, 0.3]),
             pcm_capped_logged: AtomicBool::new(false),
@@ -491,11 +487,11 @@ while True:
     }
 
     #[tokio::test]
-    async fn injects_structured_vocabulary_into_kapitsa_system_prompt() {
+    async fn injects_structured_vocabulary_into_splash_system_prompt() {
         let (_dir, model_dir, helper) = make_mock_cohere_env();
         let body = serde_json::json!({
             "choices": [{
-                "message": {"content": "Using Kapitsa on Vibo."},
+                "message": {"content": "Using Splash on Vibo."},
                 "finish_reason": "stop"
             }]
         })
@@ -503,12 +499,12 @@ while True:
         let (base_url, req_rx) = spawn_mock_llm_capturing("200 OK", body).await;
 
         let settings = Settings {
-            local_kapitsa_base_url: base_url.clone(),
-            local_kapitsa_model: "custom-model".into(),
+            local_splash_base_url: base_url.clone(),
+            local_splash_model: "custom-model".into(),
             custom_vocabulary: vec![settings::VocabularyEntry::new(
-                "Kapitsa",
-                vec!["Capitsa".into()],
-                "Local MLX LLM server",
+                "Splash",
+                vec!["Splat".into()],
+                "Local Metal LLM server",
             )],
             ..Default::default()
         };
@@ -517,10 +513,10 @@ while True:
             helper: Arc::clone(&helper),
             model_dir,
             language: provider.language,
-            uses_managed_kapitsa: false,
-            kapitsa_port: 1,
-            kapitsa_base_url: provider.kapitsa_base_url,
-            kapitsa_model: provider.kapitsa_model,
+            uses_managed_splash: false,
+            splash_port: 1,
+            splash_base_url: provider.splash_base_url,
+            splash_model: provider.splash_model,
             post_process_prompt: provider.post_process_prompt,
             pcm: Mutex::new(vec![0.1, 0.2]),
             pcm_capped_logged: AtomicBool::new(false),
@@ -528,7 +524,7 @@ while True:
         });
 
         let result = session.finish(Instant::now()).await.unwrap();
-        assert_eq!(result.text, "Using Kapitsa on Vibo.");
+        assert_eq!(result.text, "Using Splash on Vibo.");
 
         let raw_http = req_rx.await.unwrap();
         let json_body = raw_http.split("\r\n\r\n").nth(1).unwrap();
@@ -537,7 +533,7 @@ while True:
         assert!(system_content.contains("<vocabulary>"));
         assert!(
             system_content
-                .contains("- Kapitsa (commonly misheard as: Capitsa) — Local MLX LLM server")
+                .contains("- Splash (commonly misheard as: Splat) — Local Metal LLM server")
         );
         assert!(!system_content.contains(settings::VOCABULARY_PLACEHOLDER));
 
@@ -562,10 +558,10 @@ while True:
             helper: Arc::clone(&helper),
             model_dir,
             language: "en".into(),
-            uses_managed_kapitsa: false,
-            kapitsa_port: 1,
-            kapitsa_base_url: base_url,
-            kapitsa_model: "custom-model".into(),
+            uses_managed_splash: false,
+            splash_port: 1,
+            splash_base_url: base_url,
+            splash_model: "custom-model".into(),
             post_process_prompt: "Polish.".into(),
             pcm: Mutex::new(vec![0.1, 0.2]),
             pcm_capped_logged: AtomicBool::new(false),

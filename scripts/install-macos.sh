@@ -301,7 +301,7 @@ fi
 echo "==> Installed to ${INSTALL_PATH} ($(du -sh "$INSTALL_PATH" | awk '{print $1}'))"
 echo "==> Launching ${APP_NAME}..."
 if [[ -n "$HELPER_BIN" ]]; then
-    echo "    (Select Engine → Local in the menu bar to automatically set up Cohere Metal + Kapitsa.)"
+    echo "    (Select Engine → Local in the menu bar to automatically set up Cohere Metal + Splash.)"
 else
     echo "    (Cloud Mode ready — click the Vibo menu bar icon and choose Set Gemini API Key…)"
 fi

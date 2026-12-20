@@ -1,4 +1,4 @@
-//! Lifecycle management for local sidecar processes (such as Kapitsa).
+//! Lifecycle management for local sidecar processes (such as Splash).
 //!
 //! Owns the `std::process::Child` handle directly so liveness checks use `try_wait`
 //! (preventing zombie false positives), isolates children in their own process group
@@ -234,20 +234,35 @@ fn send_signal(_child: &Child, _signal: i32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Verifies that a process command line matches an expected sidecar `serve --port` invocation
-/// using exact whitespace-separated tokens (preventing substring false positives like `1312` vs `13122`).
+/// Verifies that a process command line matches an expected sidecar server invocation
+/// using exact whitespace-separated tokens (preventing substring false positives like `800` vs `8000`).
+/// Supports both `<binary> serve --port ...` and Splash's post-`execve` server process
+/// (`python3 -u -P -m server.server ... --binary .../engine/splash --port ...`).
 fn matches_orphan_command(cmd: &str, binary_hint: &str, port: Option<u16>) -> bool {
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
     if tokens.is_empty() {
         return false;
     }
-    let matches_binary = binary_hint.is_empty()
+    let hint = binary_hint.to_ascii_lowercase();
+    let is_splash_execed_server = hint == "splash"
+        && tokens.windows(2).any(|w| w == ["-m", "server.server"])
+        && tokens.windows(2).any(|w| {
+            w[0] == "--binary" && {
+                let lower = w[1].to_ascii_lowercase();
+                lower == "splash" || lower.ends_with("/splash")
+            }
+        });
+    let matches_binary = hint.is_empty()
+        || is_splash_execed_server
         || tokens.iter().any(|tok| {
             let lower = tok.to_ascii_lowercase();
-            let hint = binary_hint.to_ascii_lowercase();
-            lower == hint || lower.ends_with(&format!("/{hint}"))
+            lower == hint
+                || lower.ends_with(&format!("/{hint}"))
+                || (hint == "splash"
+                    && (lower.ends_with("/splash/libexec/install/launcher.py")
+                        || lower.ends_with("/splash/install/launcher.py")))
         });
-    if !matches_binary || !tokens.contains(&"serve") {
+    if !matches_binary || (!is_splash_execed_server && !tokens.contains(&"serve")) {
         return false;
     }
     match port {
@@ -459,7 +474,7 @@ mod tests {
         let mut unrelated = Command::new("sleep").arg("300").spawn().unwrap();
         write_pid_file(&pid_file, unrelated.id());
 
-        reap_orphan("test-unrelated", "kapitsa", &pid_file, Some(54331));
+        reap_orphan("test-unrelated", "splash", &pid_file, Some(54331));
 
         assert!(matches!(unrelated.try_wait(), Ok(None)));
         assert!(!pid_file.exists());
@@ -469,15 +484,26 @@ mod tests {
 
     #[test]
     fn orphan_command_matcher_uses_exact_port_and_binary_tokens() {
-        let cmd = "/opt/homebrew/bin/kapitsa serve --model qwen3.6-35b-a3b --host 127.0.0.1 --port 13122 --disk-cache 0";
-        assert!(matches_orphan_command(cmd, "kapitsa", Some(13122)));
-        assert!(matches_orphan_command(cmd, "kapitsa", None));
-        assert!(!matches_orphan_command(cmd, "kapitsa", Some(1312)));
-        assert!(!matches_orphan_command(cmd, "other", Some(13122)));
+        let wrapper_cmd = "/opt/homebrew/bin/splash serve --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M --host 127.0.0.1 --port 8000";
+        let launcher_cmd = "/opt/homebrew/opt/splash/libexec/python/bin/python3 -s -u /opt/homebrew/opt/splash/libexec/install/launcher.py serve --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M --port 8000";
+        let execed_cmd = "/opt/homebrew/opt/splash/libexec/python/bin/python3 -u -P -m server.server /tmp/model --model unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M --binary /opt/homebrew/opt/splash/libexec/engine/splash --port 8000 --serve-record /tmp/record.json";
+        assert!(matches_orphan_command(wrapper_cmd, "splash", Some(8000)));
+        assert!(matches_orphan_command(launcher_cmd, "splash", Some(8000)));
+        assert!(matches_orphan_command(execed_cmd, "splash", Some(8000)));
+        assert!(matches_orphan_command(execed_cmd, "splash", None));
+        assert!(!matches_orphan_command(wrapper_cmd, "splash", Some(800)));
+        assert!(!matches_orphan_command(execed_cmd, "splash", Some(800)));
+        assert!(!matches_orphan_command(launcher_cmd, "other", Some(8000)));
+        assert!(!matches_orphan_command(execed_cmd, "other", Some(8000)));
         assert!(!matches_orphan_command(
-            "/usr/bin/python3 serve --port 13122",
-            "kapitsa",
-            Some(13122)
+            "/usr/bin/python3 -m server.server --port 8000",
+            "splash",
+            Some(8000)
+        ));
+        assert!(!matches_orphan_command(
+            "/usr/bin/python3 serve --port 8000",
+            "splash",
+            Some(8000)
         ));
     }
 

@@ -1,4 +1,4 @@
-//! Pooled OpenAI-compatible HTTP client for local Kapitsa transcript post-processing.
+//! Pooled OpenAI-compatible HTTP client for local Splash transcript post-processing.
 //!
 //! Keeps loopback TCP connections warm across dictations, requests non-thinking output
 //! (`reasoning_effort: "none"`) with automatic 400/422 retry + rejection caching, and
@@ -24,7 +24,7 @@ pub struct PostProcessResult {
 
 #[derive(Debug, Clone)]
 pub(crate) enum PostProcessError {
-    /// Failed to establish or complete the HTTP transport (e.g. Kapitsa not running yet).
+    /// Failed to establish or complete the HTTP transport (e.g. Splash not running yet).
     Transport(String),
     /// Server responded with an error, timed out, or returned an invalid/empty completion.
     Other(String),
@@ -139,7 +139,7 @@ impl HttpClientPair {
         }
         let client = builder
             .build()
-            .map_err(|e| format!("Failed to build Kapitsa HTTP client: {e}"))?;
+            .map_err(|e| format!("Failed to build Splash HTTP client: {e}"))?;
         Ok(slot.get_or_init(|| client))
     }
 }
@@ -179,7 +179,7 @@ pub fn strip_think_block(s: &str) -> &str {
     s
 }
 
-/// Sends `raw_transcript` wrapped in `<transcript>...</transcript>` to Kapitsa using
+/// Sends `raw_transcript` wrapped in `<transcript>...</transcript>` to Splash using
 /// `system_prompt` verbatim, returning the cleaned text and wall-clock latency in ms.
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn post_process(
@@ -194,7 +194,7 @@ pub async fn post_process(
 }
 
 /// Variant of [`post_process`] that distinguishes connection/transport failures from
-/// HTTP/completion errors so Local Mode can lazily recover Kapitsa only when unreachable.
+/// HTTP/completion errors so Local Mode can lazily recover Splash only when unreachable.
 pub(crate) async fn post_process_checked(
     base_url: &str,
     model: &str,
@@ -217,7 +217,7 @@ pub(crate) async fn post_process_checked(
     .await
     .map_err(|_| {
         PostProcessError::Other(format!(
-            "Kapitsa post-processing timed out after {}s",
+            "Splash post-processing timed out after {}s",
             POST_PROCESS_TIMEOUT.as_secs()
         ))
     })??;
@@ -226,7 +226,7 @@ pub(crate) async fn post_process_checked(
     let cleaned = strip_think_block(&without_invisible).trim().to_string();
     if cleaned.is_empty() {
         return Err(PostProcessError::Other(
-            "Kapitsa post-processing returned an empty response".to_string(),
+            "Splash post-processing returned an empty response".to_string(),
         ));
     }
 
@@ -268,7 +268,7 @@ async fn send_request(
         .json(&request_body)
         .send()
         .await
-        .map_err(|e| PostProcessError::Transport(format!("Kapitsa HTTP request failed: {e}")))?;
+        .map_err(|e| PostProcessError::Transport(format!("Splash HTTP request failed: {e}")))?;
     let mut status = response.status();
 
     if !status.is_success()
@@ -279,7 +279,7 @@ async fn send_request(
         tracing::info!(
             status = %status,
             error = %err_body,
-            "Kapitsa rejected reasoning_effort; retrying without it"
+            "Splash rejected reasoning_effort; retrying without it"
         );
         request_body.reasoning_effort = None;
         response = client
@@ -287,7 +287,7 @@ async fn send_request(
             .json(&request_body)
             .send()
             .await
-            .map_err(|e| PostProcessError::Transport(format!("Kapitsa HTTP retry failed: {e}")))?;
+            .map_err(|e| PostProcessError::Transport(format!("Splash HTTP retry failed: {e}")))?;
         status = response.status();
         if status.is_success() {
             remember_reasoning_rejection(key);
@@ -302,28 +302,28 @@ async fn send_request(
             .take(MAX_ERROR_BODY_CHARS)
             .collect();
         return Err(PostProcessError::Other(format!(
-            "Kapitsa request failed ({status}): {truncated}"
+            "Splash request failed ({status}): {truncated}"
         )));
     }
 
     let completion: ChatCompletionResponse = response.json().await.map_err(|e| {
-        PostProcessError::Other(format!("Failed to parse Kapitsa response JSON: {e}"))
+        PostProcessError::Other(format!("Failed to parse Splash response JSON: {e}"))
     })?;
 
     let Some(choice) = completion.choices.into_iter().next() else {
         return Err(PostProcessError::Other(
-            "Kapitsa response contained no choices".to_string(),
+            "Splash response contained no choices".to_string(),
         ));
     };
 
     if choice.finish_reason.as_deref() == Some("length") {
         return Err(PostProcessError::Other(
-            "Kapitsa response was truncated at output token limit".to_string(),
+            "Splash response was truncated at output token limit".to_string(),
         ));
     }
 
     choice.message.content.ok_or_else(|| {
-        PostProcessError::Other("Kapitsa response choice contained no content".to_string())
+        PostProcessError::Other("Splash response choice contained no content".to_string())
     })
 }
 
@@ -389,7 +389,7 @@ mod tests {
 
         let res = post_process(
             &base_url,
-            "qwen3.6-35b-a3b",
+            "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M",
             "System prompt verbatim",
             "um hello world",
         )
@@ -400,7 +400,7 @@ mod tests {
         let raw_req = rx.recv().await.unwrap();
         let json_body = raw_req.split("\r\n\r\n").nth(1).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
-        assert_eq!(parsed["model"], "qwen3.6-35b-a3b");
+        assert_eq!(parsed["model"], "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M");
         assert_eq!(parsed["reasoning_effort"], "none");
         assert_eq!(parsed["messages"][0]["role"], "system");
         assert_eq!(parsed["messages"][0]["content"], "System prompt verbatim");
@@ -451,9 +451,14 @@ mod tests {
         .to_string();
         let (base_url, _rx) = spawn_mock_server(vec![("200 OK", body)]).await;
 
-        let err = post_process(&base_url, "qwen3.6-35b-a3b", "sys", "raw")
-            .await
-            .unwrap_err();
+        let err = post_process(
+            &base_url,
+            "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M",
+            "sys",
+            "raw",
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("truncated"));
     }
 }

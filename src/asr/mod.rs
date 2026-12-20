@@ -2,7 +2,7 @@
 //!
 //! Ships with:
 //! - [`gemini_live::GeminiLiveProvider`] (`gemini-transcribe-live-1`, Cloud Smart Mode)
-//! - [`cohere_metal::CohereMetalProvider`] (Cohere Transcribe 2.0 Nano via Metal + Kapitsa post-processing)
+//! - [`cohere_metal::CohereMetalProvider`] (Cohere Transcribe 2.0 Nano via Metal + Splash post-processing)
 
 pub mod cohere_metal;
 pub mod gemini_live;
@@ -29,9 +29,9 @@ pub struct AsrTimings {
     pub eos_to_final_ms: Option<f64>,
     /// Local ASR inference time (Cohere Metal), if applicable.
     pub asr_ms: Option<f64>,
-    /// Local LLM post-processing time (Kapitsa), if applicable.
+    /// Local LLM post-processing time (Splash), if applicable.
     pub post_process_ms: Option<f64>,
-    /// Post-processing model ID used (e.g. `qwen3.6-35b-a3b`), if applicable.
+    /// Post-processing model ID used (e.g. `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`), if applicable.
     pub post_process_model: Option<String>,
 }
 

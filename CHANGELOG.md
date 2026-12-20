@@ -2,6 +2,16 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.4.1] - 2026-12-20
+
+### Changed
+
+- **Migrated Local Mode post-processing from Kapitsa to Splash** — Replaced `KapitsaManager` (`src/local/kapitsa.rs`) with `SplashManager` (`src/local/splash.rs`), targeting Splash's default loopback port (`8000`) and fast all-rounder model (`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`).
+- **Low-latency Splash sidecar defaults & lifecycle** — Launches `splash serve` with `--language-only --no-webui --max-context 8K --max-concurrent-requests 1 --max-cache-disk 0 --idle-release off --shutdown-timeout 0`, probes `GET /ready` for readiness (falling back to `/v1/models` on HTTP 404), parses model IDs/aliases, hides the Splash model selector and active model name from the menu bar UI (configurable via `local_splash_model` in `settings.json`), and matches all three Splash process shapes (`splash serve`, `launcher.py`, and post-`execve` `-m server.server --binary .../splash`) in orphan reaping.
+- **Clean teardown on external quits (`NSApplicationDelegate`)** — Added `ViboAppDelegate` implementing `applicationShouldTerminate:` and `applicationWillTerminate:` so AppleEvent quits (`osascript -e 'quit app "Vibo"'`), macOS logout/restart, and Dock quits run sidecar shutdown before Vibo exits instead of leaving Splash or `vibo-cohere-helper` orphaned.
+- **Auto-setup & platform requirements** — Updated `LocalSetupManager` to install `incoai/tap/splash` via Homebrew, enforce Apple M3+ and macOS 26.4+, and wait on Splash's first-run download/preparation/warmup with immediate cancellation support.
+- **Settings migration** — Replaced `local_kapitsa_{port,base_url,model}` with `local_splash_{port,base_url,model}` (existing `settings.json` files with legacy `local_kapitsa_*` keys ignore them cleanly while preserving `engine: "local"`).
+
 ## [1.3.1] - 2026-12-16
 
 ### Added

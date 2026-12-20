@@ -819,7 +819,7 @@ pub fn open_custom_vocabulary_editor_on_main(
             let word_field = make_input(
                 mtm,
                 NSRect::new(NSPoint::new(field_x, 106.0), NSSize::new(field_w, 24.0)),
-                "e.g. Kapitsa",
+                "e.g. Splash",
             );
 
             let miss_lbl = make_label(
@@ -833,7 +833,7 @@ pub fn open_custom_vocabulary_editor_on_main(
             let misspellings_field = make_input(
                 mtm,
                 NSRect::new(NSPoint::new(field_x, 74.0), NSSize::new(field_w, 24.0)),
-                "Comma-separated, e.g. Capitsa, Kapitza",
+                "Comma-separated, e.g. Splat, Splassh",
             );
 
             let desc_lbl = make_label(
@@ -1010,22 +1010,22 @@ mod tests {
             apply_form_entry(
                 &mut entries,
                 None,
-                "Kapitsa",
-                "Capitsa, Kapitza",
-                "Local MLX server",
+                "Splash",
+                "Splat, Splassh",
+                "Local Metal server",
                 2
             ),
             ApplyOutcome::Added { index: 0 }
         );
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].misspellings, vec!["Capitsa", "Kapitza"]);
+        assert_eq!(entries[0].misspellings, vec!["Splat", "Splassh"]);
 
         // Adding case-insensitive duplicate updates existing entry in place
         assert_eq!(
-            apply_form_entry(&mut entries, None, "kapitsa", "Capitsa", "Updated desc", 2),
+            apply_form_entry(&mut entries, None, "splash", "Splat", "Updated desc", 2),
             ApplyOutcome::Updated {
                 index: 0,
-                word: "kapitsa".into()
+                word: "splash".into()
             }
         );
         assert_eq!(entries.len(), 1);
@@ -1045,10 +1045,10 @@ mod tests {
 
         // Editing row 1 to conflict with row 0 returns DuplicateConflict
         assert_eq!(
-            apply_form_entry(&mut entries, Some(1), "KAPITSA", "", "", 2),
+            apply_form_entry(&mut entries, Some(1), "SPLASH", "", "", 2),
             ApplyOutcome::DuplicateConflict {
                 existing_index: 0,
-                word: "kapitsa".into()
+                word: "splash".into()
             }
         );
 
@@ -1084,15 +1084,15 @@ mod tests {
             commit_pending_on_save(
                 &mut entries,
                 None,
-                "Kapitsa",
-                "Capitsa",
+                "Splash",
+                "Splat",
                 "Local LLM server",
                 10
             )
             .is_ok()
         );
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1].word, "Kapitsa");
+        assert_eq!(entries[1].word, "Splash");
 
         // Pending edit on selected row gets updated automatically on Save
         assert!(

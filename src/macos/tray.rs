@@ -4,7 +4,6 @@
 use crate::asr::gemini_live::GEMINI_MAX_CUSTOM_VOCABULARY;
 use crate::audio::capture;
 use crate::hotkeys;
-use crate::local::kapitsa::KapitsaManager;
 use crate::local::setup::SetupStatus;
 use crate::macos::permissions;
 use crate::settings::{
@@ -45,8 +44,6 @@ pub enum TrayAction {
     SetEngine(DictationEngine),
     OpenCustomVocabularyDialog,
     OpenPostProcessPromptDialog,
-    SelectKapitsaModel(String),
-    RefreshKapitsaModels,
     RetryLocalSetup,
     CancelLocalSetup,
     SelectMicrophone(Option<String>),
@@ -74,15 +71,12 @@ pub struct TraySnapshot {
     pub api_key_missing: bool,
     pub local_warning: Option<String>,
     pub local_setup_status: SetupStatus,
-    pub kapitsa_models: Vec<String>,
 }
 
 struct MenuTargetIvars {
     on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
     mic_names: RefCell<Vec<String>>,
     selected_mic: RefCell<Option<String>>,
-    kapitsa_models: RefCell<Vec<String>>,
-    is_local_engine: Cell<bool>,
 }
 
 const TAG_CANCEL: isize = 1;
@@ -117,7 +111,6 @@ const TAG_OPEN_SETTINGS: isize = 22;
 const TAG_OPEN_LOGS: isize = 23;
 const TAG_QUIT: isize = 24;
 const TAG_MIC_BASE: isize = 1000;
-const TAG_KAPITSA_MODEL_BASE: isize = 2000;
 
 define_class!(
     #[unsafe(super(objc2_foundation::NSObject))]
@@ -162,9 +155,6 @@ define_class!(
                     let mic_menu = build_mic_submenu(mtm, self, selected.as_deref(), &devices);
                     mic_root.setSubmenu(Some(&mic_menu));
                 }
-            }
-            if self.ivars().is_local_engine.get() {
-                (self.ivars().on_action)(TrayAction::RefreshKapitsaModels);
             }
         }
 
@@ -215,15 +205,6 @@ define_class!(
                 TAG_OPEN_SETTINGS => Some(TrayAction::OpenSettingsFile),
                 TAG_OPEN_LOGS => Some(TrayAction::OpenLogsFolder),
                 TAG_QUIT => Some(TrayAction::Quit),
-                t if t >= TAG_KAPITSA_MODEL_BASE => {
-                    let idx = (t - TAG_KAPITSA_MODEL_BASE) as usize;
-                    self.ivars()
-                        .kapitsa_models
-                        .borrow()
-                        .get(idx)
-                        .cloned()
-                        .map(TrayAction::SelectKapitsaModel)
-                }
                 t if t >= TAG_MIC_BASE => {
                     let idx = (t - TAG_MIC_BASE) as usize;
                     self.ivars()
@@ -251,8 +232,6 @@ impl ViboMenuTarget {
             on_action,
             mic_names: RefCell::new(Vec::new()),
             selected_mic: RefCell::new(None),
-            kapitsa_models: RefCell::new(Vec::new()),
-            is_local_engine: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -265,7 +244,6 @@ struct TrayInner {
     icon_cache: [Retained<NSImage>; 4],
     last_icon_idx: Cell<Option<usize>>,
     last_warning: Cell<bool>,
-    kapitsa_root: RefCell<Option<Retained<NSMenuItem>>>,
     menu_open: Cell<bool>,
     menu_dirty: Cell<bool>,
     latest_snapshot: RefCell<Option<TraySnapshot>>,
@@ -321,34 +299,6 @@ fn make_header(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
     };
     item.setEnabled(false);
     item
-}
-
-fn build_kapitsa_submenu(
-    mtm: MainThreadMarker,
-    t: &ViboMenuTarget,
-    models: &[String],
-    active_model: &str,
-) -> Retained<NSMenu> {
-    let has_exact_match = models.iter().any(|m| m.eq_ignore_ascii_case(active_model));
-    let kap_menu = NSMenu::new(mtm);
-    kap_menu.setAutoenablesItems(false);
-    for (idx, model_id) in models.iter().enumerate() {
-        let checked = if has_exact_match {
-            model_id.eq_ignore_ascii_case(active_model)
-        } else {
-            KapitsaManager::model_matches(model_id, active_model)
-        };
-        kap_menu.addItem(&make_item(
-            mtm,
-            model_id,
-            "",
-            TAG_KAPITSA_MODEL_BASE + idx as isize,
-            t,
-            true,
-            checked,
-        ));
-    }
-    kap_menu
 }
 
 fn build_mic_submenu(
@@ -587,7 +537,6 @@ pub fn init_on_main(mtm: MainThreadMarker, on_action: Arc<dyn Fn(TrayAction) + S
             icon_cache,
             last_icon_idx: Cell::new(None),
             last_warning: Cell::new(false),
-            kapitsa_root: RefCell::new(None),
             menu_open: Cell::new(false),
             menu_dirty: Cell::new(true),
             latest_snapshot: RefCell::new(None),
@@ -619,33 +568,6 @@ pub fn set_icon_state(state: TrayIconState, has_last_transcript: Option<bool>) {
     });
 }
 
-/// Updates the Kapitsa Model submenu in-place on the main thread so newly discovered models
-/// appear immediately even while the menu bar dropdown is currently open.
-pub fn update_kapitsa_models(models: Vec<String>, active_model: String) {
-    DispatchQueue::main().exec_async(move || {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        TRAY.with(|slot| {
-            let borrow = slot.borrow();
-            let Some(inner) = borrow.as_ref() else { return };
-            *inner.target.ivars().kapitsa_models.borrow_mut() = models.clone();
-            if let Some(snap) = inner.latest_snapshot.borrow_mut().as_mut() {
-                snap.kapitsa_models = models.clone();
-            }
-            if inner.menu_open.get() {
-                if let Some(kap_root) = inner.kapitsa_root.borrow().as_ref() {
-                    let kap_menu =
-                        build_kapitsa_submenu(mtm, &inner.target, &models, &active_model);
-                    kap_root.setSubmenu(Some(&kap_menu));
-                }
-            } else {
-                inner.menu_dirty.set(true);
-            }
-        });
-    });
-}
-
 pub fn update(snapshot: TraySnapshot) {
     DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else {
@@ -661,11 +583,6 @@ pub fn update(snapshot: TraySnapshot) {
                 || snapshot.local_setup_status.failed_label().is_some();
             inner.last_warning.set(warning);
             apply_cached_status_icon(mtm, inner, snapshot.icon_state, warning);
-            inner
-                .target
-                .ivars()
-                .is_local_engine
-                .set(snapshot.settings.engine == DictationEngine::Local);
             *inner.latest_snapshot.borrow_mut() = Some(snapshot);
             inner.menu_dirty.set(true);
         });
@@ -684,9 +601,6 @@ fn populate_menu_items(
 
     let t = &inner.target;
     let s = &snap.settings;
-    t.ivars()
-        .is_local_engine
-        .set(s.engine == DictationEngine::Local);
 
     let header_title = match s.engine {
         DictationEngine::Cloud => format!(
@@ -694,7 +608,7 @@ fn populate_menu_items(
             env!("CARGO_PKG_VERSION")
         ),
         DictationEngine::Local => format!(
-            "Vibo v{} — Local (Cohere + Kapitsa)",
+            "Vibo v{} — Local (Cohere + Splash)",
             env!("CARGO_PKG_VERSION")
         ),
     };
@@ -817,7 +731,7 @@ fn populate_menu_items(
     ));
     engine_menu.addItem(&make_item(
         mtm,
-        "Local — Cohere Metal + Kapitsa",
+        "Local — Cohere Metal + Splash",
         "",
         TAG_ENGINE_LOCAL,
         t,
@@ -849,7 +763,6 @@ fn populate_menu_items(
     ));
 
     // Mode-specific controls
-    *inner.kapitsa_root.borrow_mut() = None;
     if s.engine == DictationEngine::Local {
         menu.addItem(&make_item(
             mtm,
@@ -860,15 +773,6 @@ fn populate_menu_items(
             true,
             false,
         ));
-
-        *t.ivars().kapitsa_models.borrow_mut() = snap.kapitsa_models.clone();
-        let active_model = s.effective_kapitsa_model();
-        let kap_menu = build_kapitsa_submenu(mtm, t, &snap.kapitsa_models, active_model);
-        let kap_root = make_header(mtm, &format!("Kapitsa Model ({active_model})"));
-        kap_root.setEnabled(true);
-        kap_root.setSubmenu(Some(&kap_menu));
-        menu.addItem(&kap_root);
-        *inner.kapitsa_root.borrow_mut() = Some(kap_root);
     }
 
     // Microphone submenu (populated lazily in menuWillOpen: from the live device list).
@@ -1175,7 +1079,7 @@ fn make_scrollable_text_view(
     (scroll, text_view)
 }
 
-/// Shows a native modal alert to view or edit the Kapitsa post-processing system prompt.
+/// Shows a native modal alert to view or edit the Splash post-processing system prompt.
 pub fn prompt_post_process_prompt_on_main(
     current_prompt: String,
     on_save: impl FnOnce(String) + Send + 'static,
@@ -1191,7 +1095,7 @@ pub fn prompt_post_process_prompt_on_main(
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str("Post-Processing Prompt"));
         alert.setInformativeText(&NSString::from_str(
-            "System prompt sent to Kapitsa to polish Cohere transcripts.\nUse {{vocabulary}} to inject saved custom vocabulary entries (omitted when empty). Transcripts are wrapped in <transcript>…</transcript>. Press ⌘↵ to save.",
+            "System prompt sent to Splash to polish Cohere transcripts.\nUse {{vocabulary}} to inject saved custom vocabulary entries (omitted when empty). Transcripts are wrapped in <transcript>…</transcript>. Press ⌘↵ to save.",
         ));
         let save_btn = alert.addButtonWithTitle(&NSString::from_str("Save"));
         let _reset_btn = alert.addButtonWithTitle(&NSString::from_str("Reset to Default"));

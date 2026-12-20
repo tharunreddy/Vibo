@@ -1282,16 +1282,16 @@ mod tests {
         let settings = Settings {
             custom_vocabulary: vec![
                 settings::VocabularyEntry::new(
-                    "Kapitsa",
-                    vec!["Capitsa".into(), "Kapitza".into()],
-                    "Local MLX LLM server",
+                    "Splash",
+                    vec!["Splat".into(), "Splassh".into()],
+                    "Local Metal LLM server",
                 ),
                 settings::VocabularyEntry::word_only("Vibo"),
             ],
             ..Default::default()
         };
         let provider = GeminiLiveProvider::from_settings(&settings);
-        assert_eq!(provider.config.custom_vocabulary, vec!["Kapitsa", "Vibo"]);
+        assert_eq!(provider.config.custom_vocabulary, vec!["Splash", "Vibo"]);
     }
 
     #[tokio::test]

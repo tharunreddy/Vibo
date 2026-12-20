@@ -1,6 +1,6 @@
 //! Automatic, cancellable Local Mode provisioning for Vibo.
 //!
-//! When the user selects **Local Mode** (or switches to an undownloaded Kapitsa model),
+//! When the user selects **Local Mode** (or switches to a new Splash model),
 //! [`LocalSetupManager`] checks all local prerequisites and installs anything missing
 //! in the background without requiring manual terminal commands:
 //!
@@ -8,16 +8,18 @@
 //!    bundle it inside `Vibo.app/Contents/Helpers/cohere-metal/`).
 //! 2. Exports **Cohere Transcribe 2.0 Nano** Metal weights (~871 MB) from the exact pinned
 //!    `BradleyFarquharson/cohere-metal` revision embedded at compile time (`COHERE_METAL_REV`).
-//! 3. Installs **Kapitsa** via Homebrew (`brew install nace-ai/tap/kapitsa`) when missing.
-//! 4. Downloads the configured **Kapitsa** post-processing model via `kapitsa pull <model>`.
+//! 3. Installs **Splash** via Homebrew (`brew install incoai/tap/splash`) when missing.
+//! 4. Launches **Splash** with the configured model, which automatically downloads, prepares,
+//!    and warms the weights on first run until `GET /ready` returns HTTP 200.
 //!
 //! Every child process runs in its own Unix process group and appends output to
-//! `~/Library/Logs/Vibo/local-setup.log`, so switching back to Cloud Mode or quitting Vibo
-//! terminates in-flight setup cleanly without leaving orphaned background tasks.
+//! `~/Library/Logs/Vibo/local-setup.log` (or `splash-server.log` for Splash), so switching
+//! back to Cloud Mode or quitting Vibo terminates in-flight setup cleanly without leaving
+//! orphaned background tasks.
 
 use crate::local::cohere_helper;
-use crate::local::kapitsa::KapitsaManager;
 use crate::local::sidecar::open_sidecar_log;
+use crate::local::splash::SplashManager;
 use crate::settings::{self, Settings};
 use std::fs;
 use std::io::Write;
@@ -29,11 +31,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const COHERE_METAL_REPO: &str = "https://github.com/BradleyFarquharson/cohere-metal.git";
 pub const COHERE_METAL_REV: &str = env!("COHERE_METAL_REV");
-const KAPITSA_BREW_FORMULA: &str = "nace-ai/tap/kapitsa";
+const SPLASH_BREW_FORMULA: &str = "incoai/tap/splash";
 const PYTHON_BREW_FORMULA: &str = "python@3.13";
 const MIN_PYTHON_MINOR: u32 = 10;
 const MAX_PYTHON_MINOR: u32 = 14;
-const MIN_MACOS_MAJOR_FOR_METAL4: u32 = 26;
+const MIN_MACOS_VERSION_FOR_SPLASH: (u32, u32) = (26, 4);
+const SPLASH_SETUP_READY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CANCEL_TERM_GRACE: Duration = Duration::from_secs(2);
 
@@ -141,16 +144,16 @@ impl LocalSetupManager {
 
     /// Starts background Local Mode provisioning if not already running.
     ///
-    /// `kapitsa_running_with_model` should be `true` when an external/existing Kapitsa server
-    /// on the configured port is already healthy with the requested model, allowing Kapitsa
-    /// CLI/model installation steps to be skipped.
+    /// `splash_running_with_model` should be `true` when an external/existing Splash server
+    /// on the configured port is already healthy with the requested model, allowing Splash
+    /// CLI/model startup steps to be skipped.
     ///
     /// Returns `true` if a new background check/setup thread was spawned, or `false` if setup
     /// is already running.
     pub fn start_if_needed(
         self: &Arc<Self>,
         settings: Settings,
-        kapitsa_running_with_model: bool,
+        splash_running_with_model: bool,
         on_event: Arc<dyn Fn(SetupEvent) + Send + Sync>,
     ) -> bool {
         let (run_id, cancel, active_pid) = {
@@ -179,7 +182,7 @@ impl LocalSetupManager {
                     &mgr,
                     run_id,
                     &settings,
-                    kapitsa_running_with_model,
+                    splash_running_with_model,
                     &cancel,
                     &active_pid,
                     &on_event,
@@ -288,7 +291,7 @@ fn run_setup_pipeline(
     mgr: &LocalSetupManager,
     run_id: u64,
     settings: &Settings,
-    kapitsa_running_with_model: bool,
+    splash_running_with_model: bool,
     cancel: &Arc<AtomicBool>,
     active_pid: &Arc<AtomicU32>,
     on_event: &Arc<dyn Fn(SetupEvent) + Send + Sync>,
@@ -296,20 +299,19 @@ fn run_setup_pipeline(
     check_cancelled(cancel)?;
 
     let model_dir = settings.effective_local_asr_model_dir();
-    let uses_managed_kapitsa = settings.uses_managed_kapitsa();
-    let kapitsa_model = settings.effective_kapitsa_model().to_string();
+    let uses_managed_splash = settings.uses_managed_splash();
+    let splash_port = settings.effective_splash_port();
+    let splash_model = settings.effective_splash_model().to_string();
 
     let need_helper = cohere_helper::find_helper_binary().is_none();
     let need_cohere_weights = !settings::cohere_model_dir_is_ready(&model_dir);
     let need_python = need_cohere_weights && find_python_binary().is_none();
-    let need_kapitsa_cli = uses_managed_kapitsa
-        && !kapitsa_running_with_model
-        && KapitsaManager::find_kapitsa_binary().is_none();
-    let need_kapitsa_model = uses_managed_kapitsa
-        && !kapitsa_running_with_model
-        && (need_kapitsa_cli || !KapitsaManager::is_model_downloaded_locally(&kapitsa_model));
+    let need_splash_cli = uses_managed_splash
+        && !splash_running_with_model
+        && SplashManager::find_splash_binary().is_none();
+    let need_splash_start = uses_managed_splash && !splash_running_with_model;
 
-    if !need_helper && !need_cohere_weights && !need_kapitsa_cli && !need_kapitsa_model {
+    if !need_helper && !need_cohere_weights && !need_splash_cli && !need_splash_start {
         tracing::debug!("Local Mode prerequisites already satisfied");
         return Ok(false);
     }
@@ -318,10 +320,11 @@ fn run_setup_pipeline(
         need_helper,
         need_python,
         need_cohere_weights,
-        need_kapitsa_cli,
-        need_kapitsa_model,
+        need_splash_cli,
+        need_splash_start,
         model_dir = %model_dir.display(),
-        kapitsa_model = %kapitsa_model,
+        splash_port,
+        splash_model = %splash_model,
         "Starting automatic Local Mode setup"
     );
 
@@ -332,8 +335,8 @@ fn run_setup_pipeline(
     let total_steps = usize::from(need_helper)
         + usize::from(need_python)
         + usize::from(need_cohere_weights)
-        + usize::from(need_kapitsa_cli)
-        + usize::from(need_kapitsa_model);
+        + usize::from(need_splash_cli)
+        + usize::from(need_splash_start);
 
     if need_helper {
         step_index += 1;
@@ -365,27 +368,24 @@ fn run_setup_pipeline(
         export_cohere_metal_weights(&model_dir, &log_path, cancel, active_pid)?;
     }
 
-    if need_kapitsa_cli {
+    if need_splash_cli {
         step_index += 1;
         mgr.set_progress(
             run_id,
-            format!("({step_index}/{total_steps}) Installing Kapitsa server…"),
+            format!("({step_index}/{total_steps}) Installing Splash server…"),
             on_event,
         );
-        install_kapitsa_via_homebrew(&log_path, cancel, active_pid)?;
+        install_splash_via_homebrew(&log_path, cancel, active_pid)?;
     }
 
-    if need_kapitsa_model {
+    if need_splash_start {
         step_index += 1;
-        // Re-check after installing Kapitsa CLI in case ~/.cache/kapitsa/models already has it.
-        if !KapitsaManager::is_model_downloaded_locally(&kapitsa_model) {
-            mgr.set_progress(
-                run_id,
-                format!("({step_index}/{total_steps}) Downloading {kapitsa_model} weights…"),
-                on_event,
-            );
-            pull_kapitsa_model(&kapitsa_model, &log_path, cancel, active_pid)?;
-        }
+        mgr.set_progress(
+            run_id,
+            format!("({step_index}/{total_steps}) Preparing Splash model…"),
+            on_event,
+        );
+        start_and_wait_splash(splash_port, &splash_model, cancel)?;
     }
 
     tracing::info!("Automatic Local Mode setup completed successfully");
@@ -406,11 +406,19 @@ fn check_platform_requirements() -> Result<(), SetupError> {
             "Local Mode requires Apple Silicon".to_string(),
         ));
     }
-    if let Some(major) = macos_major_version()
-        && major < MIN_MACOS_MAJOR_FOR_METAL4
+    if let Some((major, minor)) = macos_version()
+        && (major, minor) < MIN_MACOS_VERSION_FOR_SPLASH
     {
         return Err(SetupError::Failed(format!(
-            "Local Mode requires macOS {MIN_MACOS_MAJOR_FOR_METAL4}+ (detected macOS {major})"
+            "Local Mode (Splash) requires macOS {}.{} or later (detected macOS {major}.{minor})",
+            MIN_MACOS_VERSION_FOR_SPLASH.0, MIN_MACOS_VERSION_FOR_SPLASH.1
+        )));
+    }
+    if let Some(brand) = cpu_brand_string()
+        && !is_supported_apple_silicon_brand(&brand)
+    {
+        return Err(SetupError::Failed(format!(
+            "Local Mode (Splash) requires Apple M3 or newer (detected {brand})"
         )));
     }
     Ok(())
@@ -676,25 +684,25 @@ fn install_python_via_homebrew(
     Ok(())
 }
 
-fn install_kapitsa_via_homebrew(
+fn install_splash_via_homebrew(
     log_path: &Path,
     cancel: &AtomicBool,
     active_pid: &AtomicU32,
 ) -> Result<(), SetupError> {
     let brew = find_brew_binary().ok_or_else(|| {
         SetupError::Failed(
-            "Homebrew required to install Kapitsa (install brew.sh, then retry)".to_string(),
+            "Homebrew required to install Splash (install brew.sh, then retry)".to_string(),
         )
     })?;
 
     let mut cmd = Command::new(&brew);
-    cmd.args(["install", KAPITSA_BREW_FORMULA])
+    cmd.args(["install", SPLASH_BREW_FORMULA])
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
         .env("HOMEBREW_NO_ENV_HINTS", "1")
         .env("NONINTERACTIVE", "1");
 
     run_cancellable_command(
-        "brew-install-kapitsa",
+        "brew-install-splash",
         &mut cmd,
         log_path,
         cancel,
@@ -703,39 +711,51 @@ fn install_kapitsa_via_homebrew(
     .map_err(|e| {
         map_step_err(
             e,
-            "Failed to install Kapitsa via Homebrew (check local-setup.log)",
+            "Failed to install Splash via Homebrew (check local-setup.log)",
         )
     })?;
 
-    if KapitsaManager::find_kapitsa_binary().is_none() {
+    if SplashManager::find_splash_binary().is_none() {
         return Err(SetupError::Failed(
-            "Kapitsa binary not found after Homebrew install".to_string(),
+            "Splash binary not found after Homebrew install".to_string(),
         ));
     }
     Ok(())
 }
 
-fn pull_kapitsa_model(
-    model: &str,
-    log_path: &Path,
-    cancel: &AtomicBool,
-    active_pid: &AtomicU32,
-) -> Result<(), SetupError> {
-    let kapitsa = KapitsaManager::find_kapitsa_binary().ok_or_else(|| {
-        SetupError::Failed("Kapitsa binary not found before model download".to_string())
+/// Starts the Vibo-managed Splash sidecar (which downloads, prepares, and warms the model on
+/// first launch) and polls `GET /ready` until ready, exited, or cancelled.
+fn start_and_wait_splash(port: u16, model: &str, cancel: &AtomicBool) -> Result<(), SetupError> {
+    check_cancelled(cancel)?;
+    let manager = SplashManager::global();
+    manager.start_blocking(port, model).map_err(|e| {
+        if cancel.load(Ordering::Acquire) {
+            SetupError::Cancelled
+        } else {
+            SetupError::Failed(e)
+        }
     })?;
 
-    let mut cmd = Command::new(&kapitsa);
-    cmd.args(["pull", model]);
-    run_cancellable_command("kapitsa-pull-model", &mut cmd, log_path, cancel, active_pid).map_err(
-        |e| {
-            map_step_err(
-                e,
-                &format!("Failed to download Kapitsa model '{model}' (check local-setup.log)"),
-            )
-        },
-    )?;
-    Ok(())
+    let start = Instant::now();
+    while start.elapsed() < SPLASH_SETUP_READY_TIMEOUT {
+        if cancel.load(Ordering::Acquire) {
+            manager.shutdown();
+            return Err(SetupError::Cancelled);
+        }
+        if matches!(manager.is_owned_alive(port), Some(false)) {
+            return Err(SetupError::Failed(format!(
+                "Failed to start Splash with '{model}' (check splash-server.log)"
+            )));
+        }
+        if SplashManager::is_ready_blocking(port) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    Err(SetupError::Failed(format!(
+        "Splash did not become ready with '{model}' in time (check splash-server.log)"
+    )))
 }
 
 fn map_step_err(err: SetupError, message: &str) -> SetupError {
@@ -981,7 +1001,7 @@ fn is_supported_python_version(major: u32, minor: u32) -> bool {
     major == 3 && (MIN_PYTHON_MINOR..=MAX_PYTHON_MINOR).contains(&minor)
 }
 
-fn macos_major_version() -> Option<u32> {
+fn macos_version() -> Option<(u32, u32)> {
     let output = Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
         .stdin(Stdio::null())
@@ -990,11 +1010,42 @@ fn macos_major_version() -> Option<u32> {
     if !output.status.success() {
         return None;
     }
-    parse_macos_major_version(&String::from_utf8_lossy(&output.stdout))
+    parse_macos_version(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn parse_macos_major_version(raw: &str) -> Option<u32> {
-    raw.trim().split('.').next()?.parse::<u32>().ok()
+fn parse_macos_version(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+fn cpu_brand_string() -> Option<String> {
+    let output = Command::new("/usr/sbin/sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let brand = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!brand.is_empty()).then_some(brand)
+}
+
+/// Rejects Apple M1 and M2 chips (Splash requires M3+); allows M3+ and unknown future chips.
+fn is_supported_apple_silicon_brand(brand: &str) -> bool {
+    let trimmed = brand.trim();
+    if let Some(rest) = trimmed.strip_prefix("Apple M")
+        && let Some(digit) = rest.chars().next()
+        && let Some(generation) = digit.to_digit(10)
+    {
+        return generation >= 3 || rest.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
+    }
+    true
 }
 
 struct TempDirGuard {
@@ -1038,11 +1089,24 @@ mod tests {
     }
 
     #[test]
-    fn parses_macos_major_versions() {
-        assert_eq!(parse_macos_major_version("26.0\n"), Some(26));
-        assert_eq!(parse_macos_major_version("27.2.1"), Some(27));
-        assert_eq!(parse_macos_major_version("15.4"), Some(15));
-        assert_eq!(parse_macos_major_version(""), None);
+    fn parses_macos_versions_and_apple_silicon_chip_generations() {
+        assert_eq!(parse_macos_version("26.0\n"), Some((26, 0)));
+        assert_eq!(parse_macos_version("26.4"), Some((26, 4)));
+        assert_eq!(parse_macos_version("27.2.1"), Some((27, 2)));
+        assert_eq!(parse_macos_version("15"), Some((15, 0)));
+        assert_eq!(parse_macos_version(""), None);
+
+        assert!((26, 4) >= MIN_MACOS_VERSION_FOR_SPLASH);
+        assert!((26, 3) < MIN_MACOS_VERSION_FOR_SPLASH);
+
+        assert!(!is_supported_apple_silicon_brand("Apple M1"));
+        assert!(!is_supported_apple_silicon_brand("Apple M1 Max"));
+        assert!(!is_supported_apple_silicon_brand("Apple M2 Pro"));
+        assert!(is_supported_apple_silicon_brand("Apple M3"));
+        assert!(is_supported_apple_silicon_brand("Apple M3 Max"));
+        assert!(is_supported_apple_silicon_brand("Apple M5 Pro"));
+        assert!(is_supported_apple_silicon_brand("Apple M10"));
+        assert!(is_supported_apple_silicon_brand("Unknown Apple Silicon"));
     }
 
     #[test]
