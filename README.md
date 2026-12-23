@@ -192,7 +192,7 @@ Most options can be configured directly from the menu bar; advanced options can 
 | `append_trailing_space` | `bool` | `true` | Append a trailing space after each pasted transcript. |
 | `preserve_clipboard` | `bool` | `true` | Restore previous clipboard contents after the target app reads the paste. |
 | `launch_at_login` | `bool` | `false` | Register/unregister macOS Login Item via `SMAppService`. |
-| `log_transcript_text` | `bool` | `true` | Include transcript text in `transcriptions.jsonl` (application logs never include transcript text). |
+| `log_transcript_text` | `bool` | `true` | Include transcript text (final and, in Local Mode, raw) in `transcriptions.jsonl` (application logs never include transcript text). |
 | `log_level` | `string` | `"info"` | Tracing log level (overridden by `RUST_LOG` when set). |
 
 > [!NOTE]
@@ -208,7 +208,7 @@ Choose **Open Logs Folder** from the menu bar or inspect `~/Library/Logs/Vibo/`:
 - **`transcriptions.jsonl`** — Append-only per-dictation latency records (`schema_version: 1`) containing:
   - `outcome` (`success`, `empty`, `silent`, `failed`, `cancelled`), `mode`, `model`, `microphone`, `standby_hit`
   - Latency milestones in ms: `audio_duration_ms`, `mic_ready_ms`, `connect_ms`, `first_partial_ms`, `stop_to_eos_ms`, `eos_to_final_ms`, `asr_ms`, `post_process_ms`, `post_process_model`, `stop_to_final_ms`, `paste_ms`, `stop_to_paste_ms`
-  - `transcript_chars`, `transcript_words`, and (when `log_transcript_text` is `true`) `transcript`
+  - `transcript_chars`, `transcript_words`, and (when `log_transcript_text` is `true`) `transcript` plus, in Local Mode, `raw_transcript` (Cohere output before post-processing)
 
 ---
 

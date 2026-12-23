@@ -354,6 +354,9 @@ pub struct DictationRecord {
     pub transcript_words: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// Local ASR output before post-processing (compare with `transcript` to see LLM edits).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_transcript: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -388,6 +391,7 @@ impl DictationRecord {
             transcript_chars: 0,
             transcript_words: 0,
             transcript: None,
+            raw_transcript: None,
             error: None,
         }
     }
@@ -410,6 +414,10 @@ impl DictationRecord {
         self.transcript_chars = text.chars().count();
         self.transcript_words = text.split_whitespace().count();
         self.transcript = include_text.then(|| text.to_string());
+    }
+
+    pub fn set_raw_transcript(&mut self, raw_text: Option<&str>, include_text: bool) {
+        self.raw_transcript = raw_text.filter(|_| include_text).map(str::to_string);
     }
 
     /// Emits a structured `tracing` summary (never containing transcript text) and appends
@@ -577,15 +585,35 @@ mod tests {
         assert_eq!(parsed["stop_to_paste_ms"], 250.5);
         assert_eq!(parsed["transcript_words"], 2);
         assert_eq!(parsed["transcript"], "Hello world.");
+        assert!(parsed.get("raw_transcript").is_none());
+    }
+
+    #[test]
+    fn logs_raw_transcript_alongside_final_text() {
+        let mut rec = DictationRecord::new(
+            3,
+            "cohere-metal",
+            "cohere-transcribe-2.0-nano",
+            "local-smart",
+        );
+        rec.set_transcript("Hello world.", true);
+        rec.set_raw_transcript(Some("um hello world"), true);
+        let json = serde_json::to_value(&rec).unwrap();
+        assert_eq!(json["transcript"], "Hello world.");
+        assert_eq!(json["raw_transcript"], "um hello world");
+        // Counts describe the final text only.
+        assert_eq!(json["transcript_words"], 2);
     }
 
     #[test]
     fn omits_transcript_when_disabled() {
         let mut rec = DictationRecord::new(2, "gemini-live", "gemini-transcribe-live-1", "smart");
         rec.set_transcript("Secret note", false);
+        rec.set_raw_transcript(Some("um secret note"), false);
         let json = serde_json::to_value(&rec).unwrap();
         assert!(json.get("microphone").is_none());
         assert!(json.get("transcript").is_none());
+        assert!(json.get("raw_transcript").is_none());
         assert_eq!(json["transcript_words"], 2);
     }
 

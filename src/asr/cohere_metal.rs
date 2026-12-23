@@ -242,6 +242,7 @@ impl AsrSession for CohereMetalSession {
                 self.stop_keep_warm_once();
                 return Ok(AsrResult {
                     text: String::new(),
+                    raw_text: None,
                     timings: AsrTimings {
                         stop_to_eos_ms: Some(stop_to_eos_ms),
                         ..Default::default()
@@ -266,6 +267,7 @@ impl AsrSession for CohereMetalSession {
                 let eos_to_final_ms = telemetry::ms(eos_started_at.elapsed());
                 return Ok(AsrResult {
                     text: String::new(),
+                    raw_text: None,
                     timings: AsrTimings {
                         standby_hit: asr.already_loaded,
                         stop_to_eos_ms: Some(stop_to_eos_ms),
@@ -321,7 +323,7 @@ impl AsrSession for CohereMetalSession {
                                     error = %err.into_message(),
                                     "Splash post-processing retry failed; falling back to raw Cohere transcript"
                                 );
-                                (raw_text, None, None)
+                                (raw_text.clone(), None, None)
                             }
                         },
                         Err(err) => {
@@ -329,7 +331,7 @@ impl AsrSession for CohereMetalSession {
                                 error = %err,
                                 "Splash server unavailable; falling back to raw Cohere transcript"
                             );
-                            (raw_text, None, None)
+                            (raw_text.clone(), None, None)
                         }
                     }
                 }
@@ -338,7 +340,7 @@ impl AsrSession for CohereMetalSession {
                         error = %err.into_message(),
                         "Splash post-processing failed; falling back to raw Cohere transcript"
                     );
-                    (raw_text, None, None)
+                    (raw_text.clone(), None, None)
                 }
             };
 
@@ -346,6 +348,7 @@ impl AsrSession for CohereMetalSession {
 
             Ok(AsrResult {
                 text: final_text,
+                raw_text: Some(raw_text),
                 timings: AsrTimings {
                     standby_hit: asr.already_loaded,
                     connect_ms: None,
@@ -453,6 +456,7 @@ while True:
 
         let result = session.finish(Instant::now()).await.unwrap();
         assert_eq!(result.text, "Polished transcript.");
+        assert_eq!(result.raw_text.as_deref(), Some("um raw transcript"));
         assert_eq!(result.timings.asr_ms, Some(15.0));
         assert!(result.timings.post_process_ms.is_some());
         assert_eq!(
@@ -570,6 +574,7 @@ while True:
 
         let result = session.finish(Instant::now()).await.unwrap();
         assert_eq!(result.text, "um raw transcript");
+        assert_eq!(result.raw_text.as_deref(), Some("um raw transcript"));
         assert_eq!(result.timings.asr_ms, Some(15.0));
         assert!(result.timings.post_process_ms.is_none());
         assert!(result.timings.post_process_model.is_none());

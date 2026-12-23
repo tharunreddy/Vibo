@@ -39,6 +39,8 @@ pub struct AsrTimings {
 #[derive(Debug, Clone)]
 pub struct AsrResult {
     pub text: String,
+    /// ASR output before local LLM post-processing, if the provider runs a separate step.
+    pub raw_text: Option<String>,
     pub timings: AsrTimings,
 }
 

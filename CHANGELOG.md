@@ -2,6 +2,16 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.5.1] - 2026-12-22
+
+### Added
+
+- **Raw transcript logging (Local Mode)** — `transcriptions.jsonl` now records `raw_transcript` (Cohere output before post-processing) next to the final `transcript`, so misheard words can be traced to either step. Controlled by the existing `log_transcript_text` setting.
+
+### Changed
+
+- **Repeatable post-processing** — Local Mode post-processing requests now use `temperature: 0`, so the same raw transcript gets consistent edits. Endpoints that reject the parameter are retried without it.
+
 ## [1.5.0] - 2026-12-22
 
 ### Added

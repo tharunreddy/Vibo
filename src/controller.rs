@@ -1072,6 +1072,8 @@ impl AppController {
                             overlay::hide();
                         } else {
                             record.set_transcript(&final_text, s.log_transcript_text);
+                            record
+                                .set_raw_transcript(res.raw_text.as_deref(), s.log_transcript_text);
                             {
                                 let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
                                 st.last_transcript = Some(final_text.clone());

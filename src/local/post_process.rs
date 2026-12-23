@@ -1,7 +1,8 @@
 //! Pooled OpenAI-compatible HTTP client for local Splash transcript post-processing.
 //!
 //! Keeps loopback TCP connections warm across dictations, requests non-thinking output
-//! (`reasoning_effort: "none"`) with automatic 400/422 retry + rejection caching, and
+//! (`reasoning_effort: "none"`) at `temperature: 0` for repeatable edits, with automatic
+//! 400/422 retry (dropping both optional parameters) + rejection caching, and
 //! strips any stray `<think>...</think>` or invisible Unicode characters from responses.
 
 use crate::settings;
@@ -51,6 +52,8 @@ struct ChatCompletionRequest {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,7 +72,7 @@ struct ChatMessageResponse {
     content: Option<String>,
 }
 
-fn reasoning_rejections() -> &'static Mutex<HashSet<String>> {
+fn optional_param_rejections() -> &'static Mutex<HashSet<String>> {
     static REJECTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     REJECTED.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -78,15 +81,15 @@ fn endpoint_key(base_url: &str, model: &str) -> String {
     format!("{}|{}", base_url.trim_end_matches('/'), model.trim())
 }
 
-fn is_reasoning_rejected(key: &str) -> bool {
-    reasoning_rejections()
+fn optional_params_rejected(key: &str) -> bool {
+    optional_param_rejections()
         .lock()
         .map(|set| set.contains(key))
         .unwrap_or(false)
 }
 
-fn remember_reasoning_rejection(key: String) {
-    if let Ok(mut set) = reasoning_rejections().lock() {
+fn remember_optional_params_rejection(key: String) {
+    if let Ok(mut set) = optional_param_rejections().lock() {
         set.insert(key);
     }
 }
@@ -247,6 +250,7 @@ async fn send_request(
     let client = shared_client(base).map_err(PostProcessError::Other)?;
 
     let key = endpoint_key(base, model);
+    let send_optional = !optional_params_rejected(&key);
     let mut request_body = ChatCompletionRequest {
         model: model.trim().to_string(),
         messages: vec![
@@ -260,7 +264,8 @@ async fn send_request(
             },
         ],
         stream: false,
-        reasoning_effort: (!is_reasoning_rejected(&key)).then(|| "none".to_string()),
+        reasoning_effort: send_optional.then(|| "none".to_string()),
+        temperature: send_optional.then_some(0.0),
     };
 
     let mut response = client
@@ -271,17 +276,15 @@ async fn send_request(
         .map_err(|e| PostProcessError::Transport(format!("Splash HTTP request failed: {e}")))?;
     let mut status = response.status();
 
-    if !status.is_success()
-        && matches!(status.as_u16(), 400 | 422)
-        && request_body.reasoning_effort.is_some()
-    {
+    if !status.is_success() && matches!(status.as_u16(), 400 | 422) && send_optional {
         let err_body = response.text().await.unwrap_or_default();
         tracing::info!(
             status = %status,
             error = %err_body,
-            "Splash rejected reasoning_effort; retrying without it"
+            "Splash rejected the request; retrying without reasoning_effort and temperature"
         );
         request_body.reasoning_effort = None;
+        request_body.temperature = None;
         response = client
             .post(&url)
             .json(&request_body)
@@ -290,7 +293,7 @@ async fn send_request(
             .map_err(|e| PostProcessError::Transport(format!("Splash HTTP retry failed: {e}")))?;
         status = response.status();
         if status.is_success() {
-            remember_reasoning_rejection(key);
+            remember_optional_params_rejection(key);
         }
     }
 
@@ -402,6 +405,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(json_body).unwrap();
         assert_eq!(parsed["model"], "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M");
         assert_eq!(parsed["reasoning_effort"], "none");
+        assert_eq!(parsed["temperature"], 0.0);
         assert_eq!(parsed["messages"][0]["role"], "system");
         assert_eq!(parsed["messages"][0]["content"], "System prompt verbatim");
         assert_eq!(parsed["messages"][1]["role"], "user");
@@ -412,7 +416,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_without_reasoning_effort_on_400() {
+    async fn retries_without_optional_params_on_400() {
         let ok_body = serde_json::json!({
             "choices": [{
                 "message": {"content": "Polished sentence."},
@@ -438,6 +442,8 @@ mod tests {
         let req2 = rx.recv().await.unwrap();
         assert!(req1.contains("reasoning_effort"));
         assert!(!req2.contains("reasoning_effort"));
+        assert!(req1.contains("temperature"));
+        assert!(!req2.contains("temperature"));
     }
 
     #[tokio::test]

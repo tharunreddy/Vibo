@@ -582,6 +582,7 @@ async fn handle_protocol_text<P: WsProtocol>(
                 }
                 let result = AsrResult {
                     text,
+                    raw_text: None,
                     timings: timings.clone(),
                 };
                 if let Some(tx) = final_tx.take()
@@ -837,6 +838,7 @@ async fn run_stream<P: WsProtocol>(
                         }
                         return Ok(AsrResult {
                             text,
+                            raw_text: None,
                             timings: timings.clone(),
                         });
                     }
@@ -847,6 +849,7 @@ async fn run_stream<P: WsProtocol>(
                         let text = protocol.on_close(None, ended)?;
                         return Ok(AsrResult {
                             text,
+                            raw_text: None,
                             timings: timings.clone(),
                         });
                     }
@@ -869,6 +872,7 @@ async fn run_stream<P: WsProtocol>(
                 );
                 let result = AsrResult {
                     text: String::new(),
+                    raw_text: None,
                     timings: timings.clone(),
                 };
                 if let Some(tx) = final_tx.take() {
@@ -888,6 +892,7 @@ async fn run_stream<P: WsProtocol>(
                 if delivered_at.is_some() {
                     return Ok(AsrResult {
                         text: String::new(),
+                        raw_text: None,
                         timings: timings.clone(),
                     });
                 }
