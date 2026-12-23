@@ -20,6 +20,7 @@
 use crate::local::cohere_helper;
 use crate::local::sidecar::open_sidecar_log;
 use crate::local::splash::SplashManager;
+use crate::local::support;
 use crate::settings::{self, Settings};
 use std::fs;
 use std::io::Write;
@@ -35,7 +36,6 @@ const SPLASH_BREW_FORMULA: &str = "incoai/tap/splash";
 const PYTHON_BREW_FORMULA: &str = "python@3.13";
 const MIN_PYTHON_MINOR: u32 = 10;
 const MAX_PYTHON_MINOR: u32 = 14;
-const MIN_MACOS_VERSION_FOR_SPLASH: (u32, u32) = (26, 4);
 const SPLASH_SETUP_READY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CANCEL_TERM_GRACE: Duration = Duration::from_secs(2);
@@ -328,7 +328,7 @@ fn run_setup_pipeline(
         "Starting automatic Local Mode setup"
     );
 
-    check_platform_requirements()?;
+    check_platform_requirements(settings)?;
 
     let log_path = LocalSetupManager::log_file_path();
     let mut step_index = 0usize;
@@ -400,28 +400,11 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), SetupError> {
     }
 }
 
-fn check_platform_requirements() -> Result<(), SetupError> {
-    if !cfg!(target_arch = "aarch64") {
-        return Err(SetupError::Failed(
-            "Local Mode requires Apple Silicon".to_string(),
-        ));
+fn check_platform_requirements(settings: &Settings) -> Result<(), SetupError> {
+    match support::unsupported_reason(settings) {
+        Some(reason) => Err(SetupError::Failed(reason.message())),
+        None => Ok(()),
     }
-    if let Some((major, minor)) = macos_version()
-        && (major, minor) < MIN_MACOS_VERSION_FOR_SPLASH
-    {
-        return Err(SetupError::Failed(format!(
-            "Local Mode (Splash) requires macOS {}.{} or later (detected macOS {major}.{minor})",
-            MIN_MACOS_VERSION_FOR_SPLASH.0, MIN_MACOS_VERSION_FOR_SPLASH.1
-        )));
-    }
-    if let Some(brand) = cpu_brand_string()
-        && !is_supported_apple_silicon_brand(&brand)
-    {
-        return Err(SetupError::Failed(format!(
-            "Local Mode (Splash) requires Apple M3 or newer (detected {brand})"
-        )));
-    }
-    Ok(())
 }
 
 fn build_dev_cohere_helper(
@@ -1001,53 +984,6 @@ fn is_supported_python_version(major: u32, minor: u32) -> bool {
     major == 3 && (MIN_PYTHON_MINOR..=MAX_PYTHON_MINOR).contains(&minor)
 }
 
-fn macos_version() -> Option<(u32, u32)> {
-    let output = Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_macos_version(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn parse_macos_version(raw: &str) -> Option<(u32, u32)> {
-    let mut parts = raw.trim().split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    Some((major, minor))
-}
-
-fn cpu_brand_string() -> Option<String> {
-    let output = Command::new("/usr/sbin/sysctl")
-        .args(["-n", "machdep.cpu.brand_string"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let brand = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!brand.is_empty()).then_some(brand)
-}
-
-/// Rejects Apple M1 and M2 chips (Splash requires M3+); allows M3+ and unknown future chips.
-fn is_supported_apple_silicon_brand(brand: &str) -> bool {
-    let trimmed = brand.trim();
-    if let Some(rest) = trimmed.strip_prefix("Apple M")
-        && let Some(digit) = rest.chars().next()
-        && let Some(generation) = digit.to_digit(10)
-    {
-        return generation >= 3 || rest.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
-    }
-    true
-}
-
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -1086,27 +1022,6 @@ mod tests {
     fn embedded_cohere_metal_rev_is_valid_sha() {
         assert_eq!(COHERE_METAL_REV.len(), 40);
         assert!(COHERE_METAL_REV.bytes().all(|b| b.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn parses_macos_versions_and_apple_silicon_chip_generations() {
-        assert_eq!(parse_macos_version("26.0\n"), Some((26, 0)));
-        assert_eq!(parse_macos_version("26.4"), Some((26, 4)));
-        assert_eq!(parse_macos_version("27.2.1"), Some((27, 2)));
-        assert_eq!(parse_macos_version("15"), Some((15, 0)));
-        assert_eq!(parse_macos_version(""), None);
-
-        assert!((26, 4) >= MIN_MACOS_VERSION_FOR_SPLASH);
-        assert!((26, 3) < MIN_MACOS_VERSION_FOR_SPLASH);
-
-        assert!(!is_supported_apple_silicon_brand("Apple M1"));
-        assert!(!is_supported_apple_silicon_brand("Apple M1 Max"));
-        assert!(!is_supported_apple_silicon_brand("Apple M2 Pro"));
-        assert!(is_supported_apple_silicon_brand("Apple M3"));
-        assert!(is_supported_apple_silicon_brand("Apple M3 Max"));
-        assert!(is_supported_apple_silicon_brand("Apple M5 Pro"));
-        assert!(is_supported_apple_silicon_brand("Apple M10"));
-        assert!(is_supported_apple_silicon_brand("Unknown Apple Silicon"));
     }
 
     #[test]

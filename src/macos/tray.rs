@@ -5,6 +5,7 @@ use crate::asr::gemini_live::GEMINI_MAX_CUSTOM_VOCABULARY;
 use crate::audio::capture;
 use crate::hotkeys;
 use crate::local::setup::SetupStatus;
+use crate::local::support::LocalUnsupported;
 use crate::macos::permissions;
 use crate::settings::{
     self, DEFAULT_POST_PROCESS_PROMPT, DictationEngine, OverlayPosition, Settings,
@@ -69,8 +70,18 @@ pub struct TraySnapshot {
     pub permissions_ok: bool,
     pub secure_input_warning: bool,
     pub api_key_missing: bool,
+    /// Why this Mac can't run Local Mode, whichever engine is selected.
+    pub local_unsupported: Option<LocalUnsupported>,
     pub local_warning: Option<String>,
     pub local_setup_status: SetupStatus,
+}
+
+impl TraySnapshot {
+    /// Set only when the selected engine is Local, so Cloud users never see a warning for it.
+    fn active_engine_unsupported(&self) -> Option<LocalUnsupported> {
+        self.local_unsupported
+            .filter(|_| self.settings.engine == DictationEngine::Local)
+    }
 }
 
 struct MenuTargetIvars {
@@ -579,6 +590,7 @@ pub fn update(snapshot: TraySnapshot) {
             let warning = !snapshot.permissions_ok
                 || snapshot.secure_input_warning
                 || snapshot.api_key_missing
+                || snapshot.active_engine_unsupported().is_some()
                 || snapshot.local_warning.is_some()
                 || snapshot.local_setup_status.failed_label().is_some();
             inner.last_warning.set(warning);
@@ -632,7 +644,10 @@ fn populate_menu_items(
             false,
         ));
     }
-    if let Some(step) = snap.local_setup_status.running_label() {
+    if let Some(reason) = snap.active_engine_unsupported() {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&make_header(mtm, &format!("⚠ {}", reason.message())));
+    } else if let Some(step) = snap.local_setup_status.running_label() {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&make_header(
             mtm,
@@ -729,13 +744,17 @@ fn populate_menu_items(
         true,
         s.engine == DictationEngine::Cloud,
     ));
+    let local_title = match snap.local_unsupported {
+        Some(reason) => format!("⊘ Local — Not supported ({})", reason.requirement()),
+        None => "Local — Cohere Metal + Splash".to_string(),
+    };
     engine_menu.addItem(&make_item(
         mtm,
-        "Local — Cohere Metal + Splash",
+        &local_title,
         "",
         TAG_ENGINE_LOCAL,
         t,
-        true,
+        snap.local_unsupported.is_none(),
         s.engine == DictationEngine::Local,
     ));
     let engine_root = make_header(mtm, &format!("Engine ({})", s.engine.label()));

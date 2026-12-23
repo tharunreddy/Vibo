@@ -2,6 +2,16 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.5.0] - 2026-12-22
+
+### Added
+
+- **Local Mode support check** — Vibo now checks chip (Apple M3+), unified memory (32 GB minimum, 48 GB+ still recommended), and macOS version (26.4+) before offering Local Mode. On unsupported Macs, Local appears greyed out in the **Engine** menu as "Not supported" with the reason, and Vibo never downloads or loads local models. The RAM minimum is skipped when `local_splash_base_url` is set.
+
+### Changed
+
+- **Unsupported Macs already set to Local Mode** — Vibo keeps the saved engine instead of silently switching to Cloud (which would send audio off-device), shows why Local Mode can't run in the menu and when the hotkey is pressed, and leaves the choice to switch with the user.
+
 ## [1.4.1] - 2026-12-20
 
 ### Changed

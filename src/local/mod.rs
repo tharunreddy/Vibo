@@ -3,6 +3,7 @@
 //! - [`cohere_helper`]: persistent Swift/Metal `vibo-cohere-helper` IPC manager
 //! - [`splash`]: local Splash LLM server lifecycle & model discovery
 //! - [`post_process`]: pooled HTTP client for OpenAI-compatible transcript polishing
+//! - [`support`]: hardware/macOS requirement check deciding whether Local Mode can run on this Mac
 //! - [`setup`]: zero-friction background Local Mode provisioning (Cohere Metal weights, Splash CLI & model)
 
 pub mod cohere_helper;
@@ -10,3 +11,4 @@ pub mod post_process;
 pub mod setup;
 pub mod sidecar;
 pub mod splash;
+pub mod support;

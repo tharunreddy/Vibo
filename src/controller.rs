@@ -10,6 +10,7 @@ use crate::hotkeys::{self, HotkeyAction, HotkeyService};
 use crate::local::cohere_helper::CohereHelperManager;
 use crate::local::setup::{LocalSetupManager, SetupEvent, SetupStatus};
 use crate::local::splash::SplashManager;
+use crate::local::support;
 use crate::macos::{autostart, overlay, permissions, tray};
 use crate::paste;
 use crate::secure_input;
@@ -307,7 +308,9 @@ impl AppController {
             }
             DictationEngine::Local => {
                 crate::asr::gemini_live::clear_standby();
-                if LocalSetupManager::global().is_running() {
+                if support::unsupported_reason(&s).is_some()
+                    || LocalSetupManager::global().is_running()
+                {
                     return;
                 }
                 self.rt.spawn(async move {
@@ -327,6 +330,18 @@ impl AppController {
         crate::asr::gemini_live::clear_standby();
         let s = self.settings_snapshot();
         if s.engine != DictationEngine::Local {
+            return;
+        }
+        // Stay on Local rather than falling back to Cloud: that would start streaming audio
+        // off-device for someone who chose the offline engine.
+        if let Some(reason) = support::unsupported_reason(&s) {
+            tracing::warn!(?reason, "Local Mode is not supported on this Mac");
+            overlay::show_notice(
+                reason.notice(),
+                overlay::NoticeKind::Error,
+                s.overlay_position,
+            );
+            self.refresh_tray();
             return;
         }
 
@@ -536,11 +551,13 @@ impl AppController {
         } else {
             SetupStatus::Idle
         };
-        let local_warning = if local_setup_status == SetupStatus::Idle {
-            self.build_provider(&s).readiness_warning()
-        } else {
-            None
-        };
+        let local_unsupported = support::unsupported_reason(&s);
+        let local_warning =
+            if local_setup_status == SetupStatus::Idle && local_unsupported.is_none() {
+                self.build_provider(&s).readiness_warning()
+            } else {
+                None
+            };
 
         tray::update(tray::TraySnapshot {
             icon_state,
@@ -549,6 +566,7 @@ impl AppController {
             permissions_ok: perms.all_granted(),
             secure_input_warning,
             api_key_missing,
+            local_unsupported,
             local_warning,
             local_setup_status,
         });
@@ -669,6 +687,17 @@ impl AppController {
 
     fn start_dictation(self: &Arc<Self>, run_seq: u64) {
         let s = self.settings_snapshot();
+        if s.engine == DictationEngine::Local
+            && let Some(reason) = support::unsupported_reason(&s)
+        {
+            self.clear_starting_on_failure(run_seq);
+            overlay::show_notice(
+                reason.notice(),
+                overlay::NoticeKind::Error,
+                s.overlay_position,
+            );
+            return;
+        }
         if s.engine == DictationEngine::Local && LocalSetupManager::global().is_running() {
             self.clear_starting_on_failure(run_seq);
             overlay::show_notice(
@@ -1263,6 +1292,17 @@ impl AppController {
                 }
             }
             tray::TrayAction::SetEngine(engine) => {
+                let current = self.settings_snapshot();
+                if engine == DictationEngine::Local
+                    && let Some(reason) = support::unsupported_reason(&current)
+                {
+                    overlay::show_notice(
+                        reason.notice(),
+                        overlay::NoticeKind::Error,
+                        current.overlay_position,
+                    );
+                    return;
+                }
                 self.cancel_current_inner(false);
                 let s = self.update_settings(|s| s.engine = engine);
                 match engine {

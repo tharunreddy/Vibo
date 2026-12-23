@@ -21,13 +21,13 @@ Switch engines anytime from the menu bar (**Engine** submenu). Smart Mode post-p
 | **Speech Recognition** | **Gemini Transcribe Live 1** (`gemini-transcribe-live-1`) over pre-warmed WebSockets | **Cohere Transcribe 2.0 Nano** on Apple Silicon GPU via [`cohere-metal`](https://github.com/BradleyFarquharson/cohere-metal) |
 | **Text Polishing** | Built-in Gemini Smart Mode | Local [**Splash**](https://github.com/incoai/splash) LLM (`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M` default) with customizable prompt |
 | **Median Stop → Paste** | **~299 ms** (~6.7 ms local overhead) | **~175 ms** *(prior Kapitsa `qwen3.6-35b-a3b` baseline; see below)* |
-| **Memory Requirement** | **~31 MB RAM** (~44 MB RSS) — runs on any Mac | **Apple Silicon (M3+) with ample RAM — 48 GB+ unified memory recommended** |
+| **Memory Requirement** | **~31 MB RAM** (~44 MB RSS) — runs on any Mac | **Apple Silicon (M3+) with at least 32 GB unified memory — 48 GB+ recommended** |
 | **macOS Requirement** | macOS 13.0+ (Apple Silicon or Intel) | macOS 26.4+ on Apple Silicon M3+ (Metal 4 tensor ops + Splash) |
 | **Languages & Vocabulary** | Auto-detects 88 languages + up to 1,000 custom vocabulary words | 14 languages (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`, or `auto`) + structured custom vocabulary (`word`, `misspellings`, `description`) injected via `{{vocabulary}}` |
 | **Privacy / Network** | Streams audio to Gemini Live API | 100% on-device — zero audio or text leaves your Mac |
 
 > [!IMPORTANT]
-> **Local Mode RAM Requirement (48 GB+ Recommended):** Local Mode can only run reliably if your MacBook has enough unified memory — **preferably 48 GB or more**. It keeps both **Cohere Transcribe 2.0 Nano** (~464 MB `q8`/`q8` on Metal GPU) and the local **Splash** post-processing model (`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`, ~24 GB download) resident alongside macOS and your everyday apps. If your Mac has less RAM (e.g., 16–24 GB), use **Cloud Mode** instead (~31 MB RAM). Switching back to Cloud Mode or quitting Vibo immediately releases all local GPU/unified memory.
+> **Local Mode RAM Requirement (32 GB Minimum, 48 GB+ Recommended):** Local Mode needs **at least 32 GB** of unified memory, and **preferably 48 GB or more** to run reliably. It keeps both **Cohere Transcribe 2.0 Nano** (~464 MB `q8`/`q8` on Metal GPU) and the local **Splash** post-processing model (`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`, ~24 GB download) resident alongside macOS and your everyday apps. On Macs that don't meet the chip, RAM, or macOS requirements, Local appears greyed out in the **Engine** menu as **Not supported** with the reason; use **Cloud Mode** instead (~31 MB RAM). Switching back to Cloud Mode or quitting Vibo immediately releases all local GPU/unified memory.
 
 ---
 
@@ -42,7 +42,7 @@ Switch engines anytime from the menu bar (**Engine** submenu). Smart Mode post-p
 - A **Google Gemini API key** with access to `gemini-transcribe-live-1` ([how to create a Gemini API key](https://aistudio.google.com/docs/api-key))
 
 ### Local Mode
-- **Apple Silicon M3 or newer** with ample RAM (preferably 48 GB+ unified memory)
+- **Apple Silicon M3 or newer** with at least 32 GB unified memory (48 GB+ recommended). The RAM minimum doesn't apply when `local_splash_base_url` points to your own server
 - **macOS 26.4+** with Swift 6+ (`cohere-metal` uses Metal 4 tensor ops; Splash requires M3+ and macOS 26.4+)
 - [**Homebrew**](https://brew.sh) and `python3` (Vibo automatically installs [**Splash**](https://github.com/incoai/splash), downloads and prepares the default LLM model on first start, and exports the Cohere Transcribe 2.0 Nano Metal weights the first time you select Local Mode)
 
@@ -70,7 +70,7 @@ This builds the Rust release binary (and on Apple Silicon, the bundled `vibo-coh
 > [!TIP]
 > **Google AI Pro subscribers** receive **$10/month** in Google Cloud & Gemini API credits through the [Google Developer Program](https://developers.google.com/program), which apply to your paid Gemini API key. See [how to claim monthly AI plan credits in Google AI Studio](https://aistudio.google.com/docs/google-ai-plans#claim-api-credits).
 
-#### Option B: Local Mode (Requires Apple Silicon M3+ & macOS 26.4+, Preferably 48 GB+ RAM)
+#### Option B: Local Mode (Requires Apple Silicon M3+, macOS 26.4+ & 32 GB+ RAM)
 1. Click the **Vibo** icon in the menu bar and select **Engine → Local — Cohere Metal + Splash**.
 2. On first use, Vibo automatically handles the entire setup in the background (progress is shown in the menu bar, and switching back to Cloud Mode cancels it cleanly):
    - Exports **Cohere Transcribe 2.0 Nano** Metal weights (~464 MB pre-quantized `q8`/`q8` to `~/.cache/cohere-metal/nano`) from the pinned `cohere-metal` revision.
