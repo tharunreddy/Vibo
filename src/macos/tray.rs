@@ -4,6 +4,7 @@
 use crate::asr::gemini_live::GEMINI_MAX_CUSTOM_VOCABULARY;
 use crate::audio::capture;
 use crate::hotkeys;
+use crate::local::polish_status::PolishStatus;
 use crate::local::setup::SetupStatus;
 use crate::local::support::LocalUnsupported;
 use crate::macos::permissions;
@@ -74,6 +75,7 @@ pub struct TraySnapshot {
     pub local_unsupported: Option<LocalUnsupported>,
     pub local_warning: Option<String>,
     pub local_setup_status: SetupStatus,
+    pub polish_status: PolishStatus,
 }
 
 impl TraySnapshot {
@@ -592,7 +594,8 @@ pub fn update(snapshot: TraySnapshot) {
                 || snapshot.api_key_missing
                 || snapshot.active_engine_unsupported().is_some()
                 || snapshot.local_warning.is_some()
-                || snapshot.local_setup_status.failed_label().is_some();
+                || snapshot.local_setup_status.failed_label().is_some()
+                || matches!(snapshot.polish_status, PolishStatus::Unavailable(_));
             inner.last_warning.set(warning);
             apply_cached_status_icon(mtm, inner, snapshot.icon_state, warning);
             *inner.latest_snapshot.borrow_mut() = Some(snapshot);
@@ -674,6 +677,39 @@ fn populate_menu_items(
             true,
             false,
         ));
+    } else if let PolishStatus::Unavailable(reason) = &snap.polish_status {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&make_header(
+            mtm,
+            "⚠ Polishing unavailable: pasting raw transcripts",
+        ));
+        menu.addItem(&make_header(mtm, &format!("     {reason}")));
+        menu.addItem(&make_item(
+            mtm,
+            "Retry Polishing Model",
+            "",
+            TAG_RETRY_LOCAL_SETUP,
+            t,
+            true,
+            false,
+        ));
+    } else if let PolishStatus::Loading(detail) = &snap.polish_status {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let label = detail.as_deref().unwrap_or("Loading polishing model…");
+        menu.addItem(&make_header(mtm, &format!("⏳ {label}")));
+        menu.addItem(&make_header(mtm, "     Dictation works, without polishing"));
+        // An ordinary load takes seconds; only one-time installs and downloads can be cancelled.
+        if detail.is_some() {
+            menu.addItem(&make_item(
+                mtm,
+                "Cancel Local Setup",
+                "",
+                TAG_CANCEL_LOCAL_SETUP,
+                t,
+                true,
+                false,
+            ));
+        }
     } else if let Some(local_warn) = &snap.local_warning {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&make_header(mtm, &format!("⚠ {local_warn}")));

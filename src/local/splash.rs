@@ -5,6 +5,7 @@
 //! memory. When no compatible server is running, spawns and owns a Vibo-managed `splash serve`
 //! sidecar using low-latency defaults tailored for dictation post-processing.
 
+use crate::local::polish_status::{LoadTracker, PolishStatusCell};
 use crate::local::post_process::HttpClientPair;
 use crate::local::sidecar::Sidecar;
 use crate::settings::{self, DEFAULT_SPLASH_MODEL};
@@ -18,6 +19,9 @@ use std::time::{Duration, Instant};
 static GLOBAL_SPLASH_MANAGER: OnceLock<Arc<SplashManager>> = OnceLock::new();
 
 const HEALTH_POLL_TIMEOUT: Duration = Duration::from_millis(600);
+/// Custom endpoints may be on another machine, so they get longer to answer than loopback.
+const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const LOAD_EXITED_REASON: &str = "Splash exited while starting (see splash-server.log)";
 
 fn health_client(base_url: &str) -> Option<&'static reqwest::Client> {
     static CLIENTS: HttpClientPair = HttpClientPair::new();
@@ -39,6 +43,7 @@ pub struct SplashManager {
     state: Arc<Mutex<ServerState>>,
     spawn_lock: Arc<tokio::sync::Mutex<()>>,
     orphan_reaped: Arc<OnceLock<()>>,
+    polish: Arc<PolishStatusCell>,
 }
 
 impl SplashManager {
@@ -47,14 +52,19 @@ impl SplashManager {
     }
 
     pub fn global() -> Arc<Self> {
-        Arc::clone(GLOBAL_SPLASH_MANAGER.get_or_init(|| Arc::new(Self::new())))
+        Arc::clone(GLOBAL_SPLASH_MANAGER.get_or_init(|| {
+            Arc::new(Self {
+                polish: PolishStatusCell::global(),
+                ..Self::new()
+            })
+        }))
     }
 
     fn pid_file_path() -> PathBuf {
         settings::logs_dir().join("splash-server.pid")
     }
 
-    fn log_file_path() -> PathBuf {
+    pub fn log_file_path() -> PathBuf {
         settings::logs_dir().join("splash-server.log")
     }
 
@@ -219,6 +229,21 @@ impl SplashManager {
         Self::fetch_models_status(base_url).await.is_some()
     }
 
+    /// Quick check that something answers at `base_url`, whatever the HTTP status (not every
+    /// OpenAI-compatible server implements `GET /models`).
+    pub async fn is_endpoint_reachable(base_url: &str) -> bool {
+        let base = base_url.trim_end_matches('/');
+        let Some(client) = health_client(base) else {
+            return false;
+        };
+        client
+            .get(format!("{base}/models"))
+            .timeout(REMOTE_PROBE_TIMEOUT)
+            .send()
+            .await
+            .is_ok()
+    }
+
     /// Compares a running model ID against a requested model ID.
     /// Allows `owner/repo` (no explicit variant) to match `owner/repo:variant`, while keeping
     /// distinct explicit variants (e.g. `:UD-Q4_K_M` vs `:UD-Q2_K_XL`) unequal.
@@ -298,10 +323,10 @@ impl SplashManager {
         Some(alive)
     }
 
-    /// Checks whether the currently owned sidecar on `port` is still alive.
-    pub fn is_owned_alive(&self, port: u16) -> Option<bool> {
-        let expected_gen = self.current_owned_generation(port)?;
-        Self::check_owned_sidecar_alive(&self.state, expected_gen)
+    /// Checks whether the sidecar started as `generation` is still alive.
+    /// Returns `None` once a newer launch or a shutdown has superseded it.
+    pub fn is_generation_alive(&self, generation: u64) -> Option<bool> {
+        Self::check_owned_sidecar_alive(&self.state, generation)
     }
 
     fn current_owned_generation(&self, port: u16) -> Option<u64> {
@@ -474,6 +499,9 @@ impl SplashManager {
                     running = ?running_models,
                     "Reusing healthy Splash server"
                 );
+                if Self::is_healthy(port).await {
+                    self.polish.set_ready_unless_failed();
+                }
                 return Ok(());
             }
 
@@ -481,6 +509,9 @@ impl SplashManager {
                 "Another Splash server is running on port {port} with {running_models:?}; cannot start '{target_model}'"
             );
             tracing::warn!("{err}");
+            self.polish.set_unavailable(format!(
+                "Port {port} is in use by Splash with a different model"
+            ));
             return Err(err);
         }
 
@@ -495,10 +526,13 @@ impl SplashManager {
             return Err("Splash startup was superseded by shutdown".to_string());
         }
 
-        let splash_bin = Self::find_splash_binary().ok_or_else(|| {
-            "Splash binary not found. Install Splash via Homebrew (`brew install incoai/tap/splash`)."
-                .to_string()
-        })?;
+        let Some(splash_bin) = Self::find_splash_binary() else {
+            self.polish.set_unavailable("Splash is not installed");
+            return Err(
+                "Splash binary not found. Install Splash via Homebrew (`brew install incoai/tap/splash`)."
+                    .to_string(),
+            );
+        };
 
         tracing::info!(
             bin = %splash_bin.display(),
@@ -510,13 +544,22 @@ impl SplashManager {
         let args = Self::serve_args(port, &target_model);
         let log_path = Self::log_file_path();
         let pid_path = Self::pid_file_path();
-        let sidecar = tokio::task::spawn_blocking(move || {
+        let mut tracker = LoadTracker::start(&log_path);
+        let spawned = tokio::task::spawn_blocking(move || {
             let mut command = Command::new(&splash_bin);
             command.args(&args);
             Sidecar::spawn("Splash", &mut command, &log_path, Some(pid_path))
         })
         .await
-        .map_err(|e| format!("Failed to join Splash spawn task: {e}"))??;
+        .map_err(|e| format!("Failed to join Splash spawn task: {e}"))
+        .and_then(|res| res);
+        let sidecar = match spawned {
+            Ok(sidecar) => sidecar,
+            Err(err) => {
+                self.polish.set_unavailable("Splash could not be started");
+                return Err(err);
+            }
+        };
 
         let superseded = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -526,6 +569,7 @@ impl SplashManager {
                 state.model = Some(target_model.clone());
                 state.port = Some(port);
                 state.sidecar = Some(sidecar);
+                self.polish.begin_auto_load();
                 None
             }
         };
@@ -536,11 +580,12 @@ impl SplashManager {
         }
 
         let state_clone = Arc::clone(&self.state);
+        let polish = Arc::clone(&self.polish);
         let model_for_log = target_model.clone();
         tokio::spawn(async move {
             let start = Instant::now();
-            let timeout = Duration::from_secs(120);
-            while start.elapsed() < timeout {
+            let mut stalled = false;
+            loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 match Self::check_owned_sidecar_alive(&state_clone, spawn_gen) {
                     None => return,
@@ -550,6 +595,7 @@ impl SplashManager {
                             model = %model_for_log,
                             "Splash sidecar exited unexpectedly before becoming ready"
                         );
+                        polish.set_unavailable(LOAD_EXITED_REASON);
                         return;
                     }
                     Some(true) => {}
@@ -561,14 +607,18 @@ impl SplashManager {
                         ready_ms = start.elapsed().as_millis() as u64,
                         "Splash server became ready"
                     );
+                    polish.set_ready();
                     return;
                 }
+                tracker.poll();
+                polish.set_loading_detail(tracker.detail());
+                // Keep polling after a stall: a slow load can still finish and clear the warning.
+                if !stalled && let Some(reason) = tracker.stall_reason() {
+                    stalled = true;
+                    tracing::warn!(port, model = %model_for_log, reason, "Splash load stalled");
+                    polish.set_unavailable(reason);
+                }
             }
-            tracing::warn!(
-                port,
-                model = %model_for_log,
-                "Splash server did not become ready within 120s (it may still be downloading weights)"
-            );
         });
 
         Ok(())
@@ -621,8 +671,23 @@ impl SplashManager {
 
     /// Terminates Vibo's owned Splash sidecar (if any), reclaiming unified memory.
     pub fn shutdown(&self) {
+        self.shutdown_if(None);
+    }
+
+    /// Like [`Self::shutdown`], but only if the launch identified by `generation` is still the
+    /// current one, so a cancelled setup run can't stop a server started after it.
+    pub fn shutdown_generation(&self, generation: u64) {
+        self.shutdown_if(Some(generation));
+    }
+
+    fn shutdown_if(&self, expected_gen: Option<u64>) {
         let maybe_sidecar = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if expected_gen.is_some_and(|expected| expected != guard.generation) {
+                return;
+            }
+            // Reset under the lock so it can't overwrite the status of a newer launch.
+            self.polish.reset();
             guard.generation = guard.generation.wrapping_add(1);
             guard.model = None;
             guard.port = None;
@@ -638,6 +703,7 @@ impl SplashManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::polish_status::PolishStatus;
     use crate::settings::DEFAULT_SPLASH_PORT;
 
     #[test]
@@ -702,6 +768,30 @@ mod tests {
             "mlx-community/Qwen3.6-35B-A3B-4bit",
             "mlx-community/Qwen3.8-27B-4bit"
         ));
+    }
+
+    #[test]
+    fn cancelled_run_cannot_stop_a_newer_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sm = SplashManager::new();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("300");
+        let sidecar =
+            Sidecar::spawn("test-splash", &mut cmd, &dir.path().join("log"), None).unwrap();
+        {
+            let mut state = sm.state.lock().unwrap();
+            state.generation = 7;
+            state.sidecar = Some(sidecar);
+        }
+        sm.polish.begin_load(None);
+
+        sm.shutdown_generation(6);
+        assert_eq!(sm.is_generation_alive(7), Some(true));
+        assert!(sm.polish.is_loading());
+
+        sm.shutdown_generation(7);
+        assert_eq!(sm.is_generation_alive(7), None);
+        assert_eq!(sm.polish.status(), PolishStatus::Unknown);
     }
 
     #[tokio::test]

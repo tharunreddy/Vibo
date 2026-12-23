@@ -29,12 +29,15 @@ pub(crate) enum PostProcessError {
     Transport(String),
     /// Server responded with an error, timed out, or returned an invalid/empty completion.
     Other(String),
+    /// Server is working, but this reply can't be used (e.g. empty because the transcript was
+    /// only filler words, or cut off at the output limit).
+    UnusableReply(String),
 }
 
 impl PostProcessError {
     pub(crate) fn into_message(self) -> String {
         match self {
-            Self::Transport(msg) | Self::Other(msg) => msg,
+            Self::Transport(msg) | Self::Other(msg) | Self::UnusableReply(msg) => msg,
         }
     }
 }
@@ -228,7 +231,7 @@ pub(crate) async fn post_process_checked(
     let without_invisible = strip_invisible_chars(&result);
     let cleaned = strip_think_block(&without_invisible).trim().to_string();
     if cleaned.is_empty() {
-        return Err(PostProcessError::Other(
+        return Err(PostProcessError::UnusableReply(
             "Splash post-processing returned an empty response".to_string(),
         ));
     }
@@ -320,13 +323,13 @@ async fn send_request(
     };
 
     if choice.finish_reason.as_deref() == Some("length") {
-        return Err(PostProcessError::Other(
+        return Err(PostProcessError::UnusableReply(
             "Splash response was truncated at output token limit".to_string(),
         ));
     }
 
     choice.message.content.ok_or_else(|| {
-        PostProcessError::Other("Splash response choice contained no content".to_string())
+        PostProcessError::UnusableReply("Splash response choice contained no content".to_string())
     })
 }
 

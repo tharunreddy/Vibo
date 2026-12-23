@@ -33,6 +33,9 @@ pub struct AsrTimings {
     pub post_process_ms: Option<f64>,
     /// Post-processing model ID used (e.g. `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`), if applicable.
     pub post_process_model: Option<String>,
+    /// Why the raw transcript was used instead of a polished one: `loading`, `unavailable`,
+    /// `failed`, or `unusable_reply`.
+    pub post_process_skipped: Option<&'static str>,
 }
 
 /// Completed transcription output paired with its measured ASR timings.

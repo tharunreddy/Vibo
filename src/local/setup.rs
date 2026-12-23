@@ -12,14 +12,18 @@
 //! 4. Launches **Splash** with the configured model, which automatically downloads, prepares,
 //!    and warms the weights on first run until `GET /ready` returns HTTP 200.
 //!
+//! Steps 1–2 are required for dictation. Steps 3–4 only affect polishing, so they report through
+//! [`PolishStatusCell`] and dictation keeps working (unpolished) while they run or if they fail.
+//!
 //! Every child process runs in its own Unix process group and appends output to
 //! `~/Library/Logs/Vibo/local-setup.log` (or `splash-server.log` for Splash), so switching
 //! back to Cloud Mode or quitting Vibo terminates in-flight setup cleanly without leaving
 //! orphaned background tasks.
 
 use crate::local::cohere_helper;
+use crate::local::polish_status::{LoadTracker, PolishStatusCell};
 use crate::local::sidecar::open_sidecar_log;
-use crate::local::splash::SplashManager;
+use crate::local::splash::{LOAD_EXITED_REASON, SplashManager};
 use crate::local::support;
 use crate::settings::{self, Settings};
 use std::fs;
@@ -36,7 +40,6 @@ const SPLASH_BREW_FORMULA: &str = "incoai/tap/splash";
 const PYTHON_BREW_FORMULA: &str = "python@3.13";
 const MIN_PYTHON_MINOR: u32 = 10;
 const MAX_PYTHON_MINOR: u32 = 14;
-const SPLASH_SETUP_READY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CANCEL_TERM_GRACE: Duration = Duration::from_secs(2);
 
@@ -76,13 +79,17 @@ pub enum SetupEvent {
     Progress(String),
     Completed,
     Cancelled,
+    /// Dictation can't work until this is fixed.
     Failed(String),
+    /// Dictation works, but transcripts won't be polished.
+    PolishFailed(String),
 }
 
 #[derive(Debug)]
 enum SetupError {
     Cancelled,
     Failed(String),
+    PolishFailed(String),
 }
 
 struct ActiveRun {
@@ -219,6 +226,13 @@ impl LocalSetupManager {
                             }
                             SetupEvent::Failed(msg)
                         }
+                        Err(SetupError::PolishFailed(msg)) => {
+                            if is_current {
+                                guard.status = SetupStatus::Idle;
+                                PolishStatusCell::global().set_unavailable(msg.clone());
+                            }
+                            SetupEvent::PolishFailed(msg)
+                        }
                     }
                 };
 
@@ -254,6 +268,14 @@ impl LocalSetupManager {
                 tracing::info!(pid, "Cancelling active Local Mode setup process");
                 kill_process_group(pid, libc::SIGTERM);
             }
+        }
+    }
+
+    /// Marks the steps dictation depends on as done while polishing setup continues.
+    fn finish_required_steps(&self, run_id: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active.as_ref().is_some_and(|r| r.id == run_id) {
+            guard.status = SetupStatus::Idle;
         }
     }
 
@@ -311,6 +333,9 @@ fn run_setup_pipeline(
         && SplashManager::find_splash_binary().is_none();
     let need_splash_start = uses_managed_splash && !splash_running_with_model;
 
+    if uses_managed_splash && splash_running_with_model {
+        PolishStatusCell::global().set_ready_unless_failed();
+    }
     if !need_helper && !need_cohere_weights && !need_splash_cli && !need_splash_start {
         tracing::debug!("Local Mode prerequisites already satisfied");
         return Ok(false);
@@ -332,11 +357,8 @@ fn run_setup_pipeline(
 
     let log_path = LocalSetupManager::log_file_path();
     let mut step_index = 0usize;
-    let total_steps = usize::from(need_helper)
-        + usize::from(need_python)
-        + usize::from(need_cohere_weights)
-        + usize::from(need_splash_cli)
-        + usize::from(need_splash_start);
+    let total_steps =
+        usize::from(need_helper) + usize::from(need_python) + usize::from(need_cohere_weights);
 
     if need_helper {
         step_index += 1;
@@ -368,24 +390,19 @@ fn run_setup_pipeline(
         export_cohere_metal_weights(&model_dir, &log_path, cancel, active_pid)?;
     }
 
+    check_cancelled(cancel)?;
+    mgr.finish_required_steps(run_id);
+
     if need_splash_cli {
-        step_index += 1;
-        mgr.set_progress(
-            run_id,
-            format!("({step_index}/{total_steps}) Installing Splash server…"),
-            on_event,
-        );
-        install_splash_via_homebrew(&log_path, cancel, active_pid)?;
+        let detail = "Installing polishing server…".to_string();
+        PolishStatusCell::global().begin_load(Some(detail.clone()));
+        on_event(SetupEvent::Progress(detail));
+        install_splash_via_homebrew(&log_path, cancel, active_pid).map_err(as_polish_err)?;
     }
 
     if need_splash_start {
-        step_index += 1;
-        mgr.set_progress(
-            run_id,
-            format!("({step_index}/{total_steps}) Preparing Splash model…"),
-            on_event,
-        );
-        start_and_wait_splash(splash_port, &splash_model, cancel)?;
+        start_and_wait_splash(splash_port, &splash_model, cancel, on_event)
+            .map_err(as_polish_err)?;
     }
 
     tracing::info!("Automatic Local Mode setup completed successfully");
@@ -442,7 +459,7 @@ fn build_dev_cohere_helper(
     )
     .map_err(|e| match e {
         SetupError::Cancelled => SetupError::Cancelled,
-        SetupError::Failed(_) => SetupError::Failed(
+        SetupError::Failed(_) | SetupError::PolishFailed(_) => SetupError::Failed(
             "Failed to build Cohere Metal helper (check local-setup.log)".to_string(),
         ),
     })?;
@@ -708,10 +725,20 @@ fn install_splash_via_homebrew(
 
 /// Starts the Vibo-managed Splash sidecar (which downloads, prepares, and warms the model on
 /// first launch) and polls `GET /ready` until ready, exited, or cancelled.
-fn start_and_wait_splash(port: u16, model: &str, cancel: &AtomicBool) -> Result<(), SetupError> {
+///
+/// A stalled load is reported as unavailable but still followed, since it may finish late.
+fn start_and_wait_splash(
+    port: u16,
+    model: &str,
+    cancel: &AtomicBool,
+    on_event: &Arc<dyn Fn(SetupEvent) + Send + Sync>,
+) -> Result<(), SetupError> {
     check_cancelled(cancel)?;
+    let polish = PolishStatusCell::global();
+    polish.begin_load(None);
     let manager = SplashManager::global();
-    manager.start_blocking(port, model).map_err(|e| {
+    let mut tracker = LoadTracker::start(&SplashManager::log_file_path());
+    let generation = manager.start_blocking(port, model).map_err(|e| {
         if cancel.load(Ordering::Acquire) {
             SetupError::Cancelled
         } else {
@@ -719,32 +746,55 @@ fn start_and_wait_splash(port: u16, model: &str, cancel: &AtomicBool) -> Result<
         }
     })?;
 
-    let start = Instant::now();
-    while start.elapsed() < SPLASH_SETUP_READY_TIMEOUT {
+    let mut announced_download = false;
+    let mut stalled = false;
+    loop {
         if cancel.load(Ordering::Acquire) {
-            manager.shutdown();
+            manager.shutdown_generation(generation);
             return Err(SetupError::Cancelled);
         }
-        if matches!(manager.is_owned_alive(port), Some(false)) {
-            return Err(SetupError::Failed(format!(
-                "Failed to start Splash with '{model}' (check splash-server.log)"
-            )));
+        match manager.is_generation_alive(generation) {
+            Some(true) => {}
+            Some(false) => {
+                tracing::warn!(port, model, "Splash exited before becoming ready");
+                return Err(SetupError::Failed(LOAD_EXITED_REASON.to_string()));
+            }
+            None => return Err(SetupError::Cancelled),
         }
         if SplashManager::is_ready_blocking(port) {
+            polish.set_ready();
             return Ok(());
+        }
+
+        tracker.poll();
+        let detail = tracker.detail();
+        if !announced_download && let Some(detail) = &detail {
+            announced_download = true;
+            on_event(SetupEvent::Progress(detail.clone()));
+        }
+        polish.set_loading_detail(detail);
+        if !stalled && let Some(reason) = tracker.stall_reason() {
+            stalled = true;
+            tracing::warn!(port, model, reason, "Splash load stalled");
+            polish.set_unavailable(reason);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-
-    Err(SetupError::Failed(format!(
-        "Splash did not become ready with '{model}' in time (check splash-server.log)"
-    )))
 }
 
 fn map_step_err(err: SetupError, message: &str) -> SetupError {
     match err {
         SetupError::Cancelled => SetupError::Cancelled,
         SetupError::Failed(_) => SetupError::Failed(message.to_string()),
+        SetupError::PolishFailed(_) => SetupError::PolishFailed(message.to_string()),
+    }
+}
+
+/// Splash is optional for dictation, so its failures only disable polishing.
+fn as_polish_err(err: SetupError) -> SetupError {
+    match err {
+        SetupError::Failed(msg) => SetupError::PolishFailed(msg),
+        other => other,
     }
 }
 

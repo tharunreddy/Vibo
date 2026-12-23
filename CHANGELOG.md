@@ -2,6 +2,24 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.6.0] - 2026-12-23
+
+### Added
+
+- **Polishing status in the menu bar (Local Mode)** — When Splash can't be installed, exits, takes over 60 s to load, or fails a request, the menu bar icon turns amber and the menu shows the reason with **Retry Polishing Model**. A popup announces each failure once, and the warning clears by itself when polishing works again. Previously, raw transcripts were pasted with only a log entry.
+- **Model download progress** — The menu shows the download percentage while Splash fetches a model.
+- **`post_process_skipped` in `transcriptions.jsonl`** — Records why a Local Mode transcript was pasted unpolished.
+
+### Changed
+
+- **Dictate while Splash loads** — The hotkey works as soon as Cohere is ready (about 0.1 s) instead of after Splash finishes loading (8 s or more). Until then, the raw transcript is pasted immediately, and dictation no longer waits up to 45 s for Splash to recover.
+- **Quieter launches** — "Setting up Local Mode…" and "Local Mode ready" now appear only for real installs and downloads. Popups wait until the current dictation finishes.
+- **No fixed limit on model downloads** — Setup no longer gives up after 30 minutes while a download is still making progress.
+
+### Fixed
+
+- **Setup cancel race** — A cancelled setup run can no longer stop a Splash server started after it.
+
 ## [1.5.1] - 2026-12-22
 
 ### Added

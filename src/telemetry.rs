@@ -347,6 +347,9 @@ pub struct DictationRecord {
     pub post_process_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_process_model: Option<String>,
+    /// Why a Local Mode transcript was pasted unpolished, if it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_process_skipped: Option<&'static str>,
     pub stop_to_final_ms: Option<f64>,
     pub paste_ms: Option<f64>,
     pub stop_to_paste_ms: Option<f64>,
@@ -385,6 +388,7 @@ impl DictationRecord {
             asr_ms: None,
             post_process_ms: None,
             post_process_model: None,
+            post_process_skipped: None,
             stop_to_final_ms: None,
             paste_ms: None,
             stop_to_paste_ms: None,
@@ -405,6 +409,7 @@ impl DictationRecord {
         self.asr_ms = timings.asr_ms;
         self.post_process_ms = timings.post_process_ms;
         self.post_process_model = timings.post_process_model.clone();
+        self.post_process_skipped = timings.post_process_skipped;
         if let (Some(a), Some(b)) = (timings.stop_to_eos_ms, timings.eos_to_final_ms) {
             self.stop_to_final_ms = Some(((a + b) * 10.0).round() / 10.0);
         }
@@ -440,6 +445,7 @@ impl DictationRecord {
             asr_ms = ?self.asr_ms,
             post_process_ms = ?self.post_process_ms,
             post_process_model = ?self.post_process_model,
+            post_process_skipped = ?self.post_process_skipped,
             stop_to_final_ms = ?self.stop_to_final_ms,
             paste_ms = ?self.paste_ms,
             stop_to_paste_ms = ?self.stop_to_paste_ms,
@@ -566,6 +572,7 @@ mod tests {
             asr_ms: None,
             post_process_ms: None,
             post_process_model: None,
+            post_process_skipped: Some("loading"),
         });
         rec.paste_ms = Some(28.0);
         rec.stop_to_paste_ms = Some(250.5);
@@ -582,6 +589,7 @@ mod tests {
         assert_eq!(parsed["microphone"], "MacBook Pro Microphone");
         assert_eq!(parsed["standby_hit"], true);
         assert_eq!(parsed["stop_to_final_ms"], 222.5);
+        assert_eq!(parsed["post_process_skipped"], "loading");
         assert_eq!(parsed["stop_to_paste_ms"], 250.5);
         assert_eq!(parsed["transcript_words"], 2);
         assert_eq!(parsed["transcript"], "Hello world.");

@@ -739,8 +739,8 @@ pub fn update_levels(levels: [f32; WAVE_BARS]) {
     });
 }
 
-pub fn show_polishing() {
-    DispatchQueue::main().exec_async(|| {
+pub fn show_polishing(label: &'static str) {
+    DispatchQueue::main().exec_async(move || {
         OVERLAY.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(inner) = borrow.as_mut() else { return };
@@ -759,7 +759,7 @@ pub fn show_polishing() {
                 )));
             inner
                 .status_label
-                .setStringValue(&NSString::from_str("Polishing…"));
+                .setStringValue(&NSString::from_str(label));
             inner.status_label.setHidden(false);
         });
     });
@@ -811,6 +811,29 @@ pub fn show_notice(message: String, kind: NoticeKind, position: OverlayPosition)
             }
         });
     }
+}
+
+/// Hides the overlay after a dictation, leaving a notice that has since replaced it on screen.
+///
+/// Unlike [`hide`] this doesn't start a new overlay generation, so it can neither cancel a notice
+/// that is still queued nor hide a newer dictation.
+pub fn hide_dictation() {
+    let generation = OVERLAY_GEN.load(Ordering::SeqCst);
+    DispatchQueue::main().exec_async(move || {
+        if OVERLAY_GEN.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        OVERLAY.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(inner) = borrow.as_mut() else { return };
+            if inner.mode == OverlayMode::Notice {
+                return;
+            }
+            unsafe { inner.spinner.stopAnimation(None) };
+            inner.panel.orderOut(None);
+            inner.mode = OverlayMode::Hidden;
+        });
+    });
 }
 
 pub fn hide() {

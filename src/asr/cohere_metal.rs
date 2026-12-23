@@ -6,11 +6,14 @@
 //! - Pipes the clean Cohere transcript into local Splash (or a custom OpenAI-compatible
 //!   endpoint when `local_splash_base_url` is configured) with the user's rendered system
 //!   prompt (expanding `{{vocabulary}}` when present) and fixed `<transcript>...</transcript>`
-//!   user framing, falling back to the raw Cohere transcript if post-processing fails or times out.
+//!   user framing.
+//! - Never waits for polishing to become available: while Splash is loading, or if it fails, the
+//!   raw Cohere transcript is returned and [`PolishStatusCell`] records why for the menu bar.
 
 use crate::asr::{AsrProvider, AsrResult, AsrSession, AsrTimings, TextCallback};
 use crate::local::cohere_helper::{self, CohereHelperManager};
-use crate::local::post_process::{self, PostProcessError};
+use crate::local::polish_status::{PolishStatus, PolishStatusCell};
+use crate::local::post_process::{self, PostProcessError, PostProcessResult};
 use crate::local::splash::SplashManager;
 use crate::settings::{self, Settings};
 use crate::telemetry;
@@ -67,6 +70,19 @@ impl CohereMetalProvider {
         }
         Ok(())
     }
+
+    /// Whether speech-to-text can run, regardless of the state of polishing.
+    pub fn can_transcribe(&self) -> bool {
+        cohere_helper::find_helper_binary().is_some()
+            && settings::cohere_model_dir_is_ready(&self.model_dir)
+    }
+
+    /// Loads Cohere (~0.1 s) without touching Splash.
+    pub fn warm_asr_only(&self) {
+        if self.can_transcribe() {
+            CohereHelperManager::global().warm(self.model_dir.clone());
+        }
+    }
 }
 
 impl AsrProvider for CohereMetalProvider {
@@ -108,7 +124,10 @@ impl AsrProvider for CohereMetalProvider {
         // Confirm managed Splash is alive in the background while the user speaks so the
         // stop-to-paste critical path can POST /v1/chat/completions directly without a serial
         // GET /v1/models health round-trip.
+        // Skipped while a launch is already in progress so it isn't interrupted.
+        let polish = PolishStatusCell::global();
         if self.uses_managed_splash
+            && !polish.is_loading()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let port = self.splash_port;
@@ -122,6 +141,7 @@ impl AsrProvider for CohereMetalProvider {
 
         Ok(Box::new(CohereMetalSession {
             helper,
+            polish,
             model_dir: self.model_dir.clone(),
             language: self.language.clone(),
             uses_managed_splash: self.uses_managed_splash,
@@ -136,12 +156,8 @@ impl AsrProvider for CohereMetalProvider {
     }
 
     fn warm(&self) {
-        if cohere_helper::find_helper_binary().is_some()
-            && settings::cohere_model_dir_is_ready(&self.model_dir)
-        {
-            CohereHelperManager::global().warm(self.model_dir.clone());
-        }
-        if !self.uses_managed_splash {
+        self.warm_asr_only();
+        if !self.uses_managed_splash || PolishStatusCell::global().is_loading() {
             return;
         }
         let port = self.splash_port;
@@ -183,6 +199,7 @@ impl AsrProvider for CohereMetalProvider {
 
 struct CohereMetalSession {
     helper: Arc<CohereHelperManager>,
+    polish: Arc<PolishStatusCell>,
     model_dir: PathBuf,
     language: String,
     uses_managed_splash: bool,
@@ -199,6 +216,67 @@ impl CohereMetalSession {
     fn stop_keep_warm_once(&self) {
         if !self.keep_warm_stopped.swap(true, Ordering::AcqRel) {
             self.helper.keep_warm_stop();
+        }
+    }
+
+    /// Returns why polishing should be skipped right now, without ever waiting for a model load.
+    async fn polish_skip_reason(&self) -> Option<&'static str> {
+        let reachable = match (self.polish.status(), self.uses_managed_splash) {
+            (PolishStatus::Loading(_), _) => return Some("loading"),
+            (PolishStatus::Ready, _) | (PolishStatus::Unknown, false) => true,
+            (_, true) => SplashManager::is_healthy(self.splash_port).await,
+            (_, false) => SplashManager::is_endpoint_reachable(&self.splash_base_url).await,
+        };
+        (!reachable).then_some("unavailable")
+    }
+
+    /// Polishes `raw_text`, or returns why the raw transcript should be used instead.
+    async fn polish(&self, raw_text: &str) -> Result<PostProcessResult, &'static str> {
+        if let Some(reason) = self.polish_skip_reason().await {
+            tracing::info!(
+                reason,
+                "Skipping post-processing; using raw Cohere transcript"
+            );
+            // Keep a more specific reason (e.g. a crash or stalled load) if one is already shown.
+            if reason == "unavailable" && self.polish.status() == PolishStatus::Unknown {
+                self.polish
+                    .set_unavailable("The polishing server isn't responding");
+            }
+            return Err(reason);
+        }
+
+        match post_process::post_process_checked(
+            &self.splash_base_url,
+            &self.splash_model,
+            &self.post_process_prompt,
+            raw_text,
+        )
+        .await
+        {
+            Ok(polished) => {
+                self.polish.set_ready();
+                Ok(polished)
+            }
+            Err(err) => {
+                let (skipped, unavailable_reason) = match &err {
+                    PostProcessError::UnusableReply(_) => ("unusable_reply", None),
+                    PostProcessError::Transport(_) => {
+                        ("failed", Some("The polishing server isn't responding"))
+                    }
+                    PostProcessError::Other(_) => {
+                        ("failed", Some("The polishing server returned an error"))
+                    }
+                };
+                tracing::warn!(
+                    error = %err.into_message(),
+                    "Splash post-processing failed; falling back to raw Cohere transcript"
+                );
+                match unavailable_reason {
+                    Some(reason) => self.polish.set_unavailable(reason),
+                    None => self.polish.set_ready(),
+                }
+                Err(skipped)
+            }
         }
     }
 }
@@ -278,71 +356,17 @@ impl AsrSession for CohereMetalSession {
                 });
             }
 
-            // Always run post-processing in Local Mode (Smart Mode is always on).
-            // Fast path: POST directly to Splash without a serial GET /v1/models round-trip on
-            // the critical path. Only if transport fails (e.g. sidecar crashed or still starting)
-            // and Splash is Vibo-managed do we run `ensure_ready()` and retry once.
-            let first_attempt = post_process::post_process_checked(
-                &self.splash_base_url,
-                &self.splash_model,
-                &self.post_process_prompt,
-                &raw_text,
-            )
-            .await;
-
-            let (final_text, post_process_ms, post_process_model) = match first_attempt {
-                Ok(polished) => (
-                    polished.text,
-                    Some(polished.duration_ms),
-                    Some(self.splash_model.clone()),
-                ),
-                Err(PostProcessError::Transport(first_err)) if self.uses_managed_splash => {
-                    tracing::debug!(
-                        error = %first_err,
-                        "Splash fast-path POST failed; verifying managed sidecar and retrying once"
-                    );
-                    match SplashManager::global()
-                        .ensure_ready(self.splash_port, &self.splash_model, SPLASH_READY_TIMEOUT)
-                        .await
-                    {
-                        Ok(()) => match post_process::post_process_checked(
-                            &self.splash_base_url,
-                            &self.splash_model,
-                            &self.post_process_prompt,
-                            &raw_text,
-                        )
-                        .await
-                        {
-                            Ok(polished) => (
-                                polished.text,
-                                Some(polished.duration_ms),
-                                Some(self.splash_model.clone()),
-                            ),
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err.into_message(),
-                                    "Splash post-processing retry failed; falling back to raw Cohere transcript"
-                                );
-                                (raw_text.clone(), None, None)
-                            }
-                        },
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "Splash server unavailable; falling back to raw Cohere transcript"
-                            );
-                            (raw_text.clone(), None, None)
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err.into_message(),
-                        "Splash post-processing failed; falling back to raw Cohere transcript"
-                    );
-                    (raw_text.clone(), None, None)
-                }
-            };
+            // Local Mode polishes every transcript, unless that would mean waiting for Splash.
+            let (final_text, post_process_ms, post_process_model, post_process_skipped) =
+                match self.polish(&raw_text).await {
+                    Ok(polished) => (
+                        polished.text,
+                        Some(polished.duration_ms),
+                        Some(self.splash_model.clone()),
+                        None,
+                    ),
+                    Err(skipped) => (raw_text.clone(), None, None, Some(skipped)),
+                };
 
             let eos_to_final_ms = telemetry::ms(eos_started_at.elapsed());
 
@@ -358,6 +382,7 @@ impl AsrSession for CohereMetalSession {
                     asr_ms: Some(asr.asr_ms),
                     post_process_ms,
                     post_process_model,
+                    post_process_skipped,
                 },
             })
         })
@@ -442,6 +467,7 @@ while True:
 
         let session = Box::new(CohereMetalSession {
             helper: Arc::clone(&helper),
+            polish: Arc::default(),
             model_dir,
             language: "en".into(),
             uses_managed_splash: false,
@@ -515,6 +541,7 @@ while True:
         let provider = CohereMetalProvider::from_settings(&settings);
         let session = Box::new(CohereMetalSession {
             helper: Arc::clone(&helper),
+            polish: Arc::default(),
             model_dir,
             language: provider.language,
             uses_managed_splash: false,
@@ -560,6 +587,7 @@ while True:
 
         let session = Box::new(CohereMetalSession {
             helper: Arc::clone(&helper),
+            polish: Arc::default(),
             model_dir,
             language: "en".into(),
             uses_managed_splash: false,
@@ -578,6 +606,112 @@ while True:
         assert_eq!(result.timings.asr_ms, Some(15.0));
         assert!(result.timings.post_process_ms.is_none());
         assert!(result.timings.post_process_model.is_none());
+        helper.shutdown();
+    }
+
+    fn session_with(
+        helper: &Arc<CohereHelperManager>,
+        model_dir: PathBuf,
+        base_url: String,
+        polish: &Arc<PolishStatusCell>,
+    ) -> Box<CohereMetalSession> {
+        Box::new(CohereMetalSession {
+            helper: Arc::clone(helper),
+            polish: Arc::clone(polish),
+            model_dir,
+            language: "en".into(),
+            uses_managed_splash: false,
+            splash_port: 1,
+            splash_base_url: base_url,
+            splash_model: "custom-model".into(),
+            post_process_prompt: "Polish.".into(),
+            pcm: Mutex::new(vec![0.1, 0.2]),
+            pcm_capped_logged: AtomicBool::new(false),
+            keep_warm_stopped: AtomicBool::new(false),
+        })
+    }
+
+    #[tokio::test]
+    async fn pastes_raw_transcript_without_contacting_splash_while_loading() {
+        let (_dir, model_dir, helper) = make_mock_cohere_env();
+        let (base_url, mut request) = spawn_mock_llm_capturing("200 OK", "{}".into()).await;
+        let polish = Arc::new(PolishStatusCell::default());
+        polish.begin_load(None);
+
+        let result = session_with(&helper, model_dir, base_url, &polish)
+            .finish(Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(result.text, "um raw transcript");
+        assert_eq!(result.timings.post_process_skipped, Some("loading"));
+        assert!(request.try_recv().is_err(), "Splash must not be contacted");
+        assert_eq!(polish.status(), PolishStatus::Loading(None));
+        helper.shutdown();
+    }
+
+    #[tokio::test]
+    async fn failed_polish_is_reported_and_clears_once_polishing_works() {
+        let (_dir, model_dir, helper) = make_mock_cohere_env();
+        let polish = Arc::new(PolishStatusCell::default());
+        polish.set_ready();
+
+        // Nothing listens on the discard port, so the request fails immediately.
+        let dead = "http://127.0.0.1:9/v1".to_string();
+        let result = session_with(&helper, model_dir.clone(), dead.clone(), &polish)
+            .finish(Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(result.text, "um raw transcript");
+        assert_eq!(result.timings.post_process_skipped, Some("failed"));
+        assert!(matches!(polish.status(), PolishStatus::Unavailable(_)));
+
+        let result = session_with(&helper, model_dir.clone(), dead, &polish)
+            .finish(Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(result.timings.post_process_skipped, Some("unavailable"));
+
+        // First connection answers the reachability probe (a 404 still counts), second polishes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let polished =
+                r#"{"choices":[{"message":{"content":"Polished."},"finish_reason":"stop"}]}"#;
+            for (status, body) in [("404 Not Found", "{}"), ("200 OK", polished)] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16_384];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let result = session_with(&helper, model_dir, base_url, &polish)
+            .finish(Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(result.text, "Polished.");
+        assert_eq!(result.timings.post_process_skipped, None);
+        assert_eq!(polish.status(), PolishStatus::Ready);
+        helper.shutdown();
+    }
+
+    #[tokio::test]
+    async fn empty_reply_from_a_working_server_is_not_a_failure() {
+        let (_dir, model_dir, helper) = make_mock_cohere_env();
+        let body = r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#;
+        let base_url = spawn_mock_llm("200 OK", body.into()).await;
+        let polish = Arc::new(PolishStatusCell::default());
+
+        let result = session_with(&helper, model_dir, base_url, &polish)
+            .finish(Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(result.text, "um raw transcript");
+        assert_eq!(result.timings.post_process_skipped, Some("unusable_reply"));
+        assert_eq!(polish.status(), PolishStatus::Ready);
         helper.shutdown();
     }
 }

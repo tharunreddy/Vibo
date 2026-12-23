@@ -76,6 +76,7 @@ This builds the Rust release binary (and on Apple Silicon, the bundled `vibo-coh
    - Exports **Cohere Transcribe 2.0 Nano** Metal weights (~464 MB pre-quantized `q8`/`q8` to `~/.cache/cohere-metal/nano`) from the pinned `cohere-metal` revision.
    - Installs **Splash** via Homebrew (`brew install incoai/tap/splash`) if not already installed.
    - Starts **Splash** with the default recommended model (`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M`, ~24 GB download), which downloads, prepares, and warms the weights on first run.
+   - Lets you dictate as soon as Cohere is ready. Until Splash finishes loading, transcripts are pasted without polishing.
    - Reuses an already-running Splash server on port `8000` when compatible, or manages its own sidecar with clean teardown on mode switch or quit.
 
 ### 3. Grant Permissions
@@ -99,6 +100,7 @@ Focus any text field and use **`Right ⌥ + Right ⌘`** (default):
 ### Dual-Engine Architecture
 - **Pre-Warmed Cloud WebSockets** — Maintains a **Standby Pool** for `gemini-transcribe-live-1` with 45 s overlapped socket rotation and 20 s keepalive pings, manual VAD (`activityStart` / `activityEnd`), up to 1,000 custom vocabulary phrases, and automatic 88-language detection.
 - **Native Metal 4 Local Pipeline** — Streams raw 16 kHz `f32` PCM to the resident `vibo-cohere-helper` process over stdin/stdout with GPU clock keep-warm while recording, then polishes the clean transcript through local Splash over pooled loopback HTTP.
+- **Dictate While Polishing Loads** — Cohere is ready in about 0.1 s, so dictation works while Splash is still loading; those transcripts are pasted raw (without post-processing or custom vocabulary fixes). If polishing fails or stalls, the menu bar icon turns amber and the menu shows the reason with **Retry Polishing Model**.
 - **Editable Local Post-Processing** — Includes a native **Post-Processing Prompt…** dialog (with **Reset to Default** and fixed `<transcript>…</transcript>` framing). The Splash model ID stays hidden in the UI and can be overridden via `local_splash_model` in `settings.json`.
 
 ### Native macOS Experience (Zero WebView)
@@ -208,6 +210,7 @@ Choose **Open Logs Folder** from the menu bar or inspect `~/Library/Logs/Vibo/`:
 - **`transcriptions.jsonl`** — Append-only per-dictation latency records (`schema_version: 1`) containing:
   - `outcome` (`success`, `empty`, `silent`, `failed`, `cancelled`), `mode`, `model`, `microphone`, `standby_hit`
   - Latency milestones in ms: `audio_duration_ms`, `mic_ready_ms`, `connect_ms`, `first_partial_ms`, `stop_to_eos_ms`, `eos_to_final_ms`, `asr_ms`, `post_process_ms`, `post_process_model`, `stop_to_final_ms`, `paste_ms`, `stop_to_paste_ms`
+  - `post_process_skipped` when a Local Mode transcript was pasted unpolished: `loading`, `unavailable`, `failed` (the request failed), or `unusable_reply` (an empty or cut-off reply)
   - `transcript_chars`, `transcript_words`, and (when `log_transcript_text` is `true`) `transcript` plus, in Local Mode, `raw_transcript` (Cohere output before post-processing)
 
 ---

@@ -8,6 +8,7 @@ use crate::audio::capture::{ActiveCapture, TARGET_SAMPLE_RATE};
 use crate::audio::sound::{self, ChimeKind};
 use crate::hotkeys::{self, HotkeyAction, HotkeyService};
 use crate::local::cohere_helper::CohereHelperManager;
+use crate::local::polish_status::{PolishStatus, PolishStatusCell};
 use crate::local::setup::{LocalSetupManager, SetupEvent, SetupStatus};
 use crate::local::splash::SplashManager;
 use crate::local::support;
@@ -54,6 +55,14 @@ struct State {
     toggled_on: bool,
     last_transcript: Option<String>,
     secure_input_active: bool,
+    /// Notice held back during a dictation so it doesn't cover the recording overlay.
+    deferred_notice: Option<(String, overlay::NoticeKind)>,
+}
+
+impl State {
+    fn is_dictating(&self) -> bool {
+        self.starting.is_some() || self.recording.is_some() || self.polishing.is_some()
+    }
 }
 
 pub struct AppController {
@@ -110,6 +119,7 @@ impl AppController {
         }
         self.refresh_tray();
         self.start_background_monitors();
+        self.start_polish_status_monitor();
     }
 
     fn install_signal_handlers(self: &Arc<Self>) {
@@ -323,10 +333,70 @@ impl AppController {
         }
     }
 
+    /// Keeps the menu bar in sync with polishing availability and announces each failure once.
+    fn start_polish_status_monitor(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let mut rx = PolishStatusCell::global().subscribe();
+        self.rt.spawn(async move {
+            let mut announced_episode = 0;
+            loop {
+                let snapshot = rx.borrow_and_update().clone();
+                let Some(ctrl) = weak.upgrade() else { break };
+                if ctrl.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                ctrl.refresh_tray();
+                if let PolishStatus::Unavailable(reason) = &snapshot.status
+                    && snapshot.failure_episode != announced_episode
+                    && ctrl.settings_snapshot().engine == DictationEngine::Local
+                {
+                    announced_episode = snapshot.failure_episode;
+                    tracing::warn!(%reason, "Polishing unavailable; pasting raw transcripts");
+                    ctrl.notify_when_idle(
+                        "Polishing unavailable, pasting raw text",
+                        overlay::NoticeKind::Warning,
+                    );
+                }
+                drop(ctrl);
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Shows a background notice now, or right after the current dictation if one is active.
+    fn notify_when_idle(&self, message: impl Into<String>, kind: overlay::NoticeKind) {
+        let message = message.into();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.is_dictating() {
+                st.deferred_notice = Some((message, kind));
+                return;
+            }
+        }
+        overlay::show_notice(message, kind, self.settings_snapshot().overlay_position);
+    }
+
+    /// Closes the dictation overlay, replacing it with a held-back notice if there is one.
+    fn dismiss_dictation_overlay(&self) {
+        let deferred = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.deferred_notice.take()
+        };
+        match deferred {
+            Some((message, kind)) => {
+                overlay::show_notice(message, kind, self.settings_snapshot().overlay_position);
+            }
+            None => overlay::hide_dictation(),
+        }
+    }
+
     /// Checks Local Mode prerequisites and automatically downloads/installs any missing
     /// components (Cohere Metal weights, Splash server, and Splash LLM weights) in the
-    /// background, then warms Local Mode as soon as everything is ready.
-    fn ensure_local_setup(self: &Arc<Self>, already_ready_notice: Option<String>) {
+    /// background. Dictation works as soon as Cohere is available; polishing follows once
+    /// Splash is ready. `ready_notice` is shown when everything finishes loading.
+    fn ensure_local_setup(self: &Arc<Self>, ready_notice: Option<String>) {
         crate::asr::gemini_live::clear_standby();
         let s = self.settings_snapshot();
         if s.engine != DictationEngine::Local {
@@ -344,6 +414,10 @@ impl AppController {
             self.refresh_tray();
             return;
         }
+
+        let provider = CohereMetalProvider::from_settings(&s);
+        let can_transcribe = provider.can_transcribe();
+        provider.warm_asr_only();
 
         let ctrl = Arc::clone(self);
         self.rt.spawn(async move {
@@ -376,22 +450,18 @@ impl AppController {
                     SetupEvent::AlreadyReady => {
                         if ctrl_cb.settings_snapshot().engine == DictationEngine::Local {
                             ctrl_cb.warm_asr();
-                            if let Some(msg) = &already_ready_notice {
-                                overlay::show_notice(
-                                    msg.clone(),
-                                    overlay::NoticeKind::Warning,
-                                    pos,
-                                );
+                            if let Some(msg) = &ready_notice {
+                                ctrl_cb.notify_when_idle(msg.clone(), overlay::NoticeKind::Warning);
                             }
                         }
                         ctrl_cb.refresh_tray();
                     }
                     SetupEvent::Progress(_step) => {
+                        // Only emitted for one-time installs and downloads, not ordinary loads.
                         if !noticed_start.swap(true, Ordering::AcqRel) {
-                            overlay::show_notice(
-                                "Setting up Local Mode…".into(),
+                            ctrl_cb.notify_when_idle(
+                                "Setting up Local Mode…",
                                 overlay::NoticeKind::Warning,
-                                pos,
                             );
                         }
                         ctrl_cb.refresh_tray();
@@ -399,15 +469,23 @@ impl AppController {
                     SetupEvent::Completed => {
                         if ctrl_cb.settings_snapshot().engine == DictationEngine::Local {
                             ctrl_cb.warm_asr();
-                            overlay::show_notice(
-                                "Local Mode ready".into(),
-                                overlay::NoticeKind::Warning,
-                                pos,
-                            );
+                            let notice = if noticed_start.load(Ordering::Acquire) {
+                                Some("Local Mode ready".to_string())
+                            } else {
+                                ready_notice.clone()
+                            };
+                            if let Some(msg) = notice {
+                                ctrl_cb.notify_when_idle(msg, overlay::NoticeKind::Warning);
+                            }
                         }
                         ctrl_cb.refresh_tray();
                     }
                     SetupEvent::Cancelled => {
+                        ctrl_cb.refresh_tray();
+                    }
+                    SetupEvent::PolishFailed(err) => {
+                        // The polish status monitor announces this; dictation keeps working.
+                        tracing::error!(error = %err, "Polishing model setup failed");
                         ctrl_cb.refresh_tray();
                     }
                     SetupEvent::Failed(err) => {
@@ -424,7 +502,7 @@ impl AppController {
                 }),
             );
 
-            if !started {
+            if !started && !can_transcribe {
                 // Setup is already running; remind the user smoothly.
                 overlay::show_notice(
                     "Setting up Local Mode…".into(),
@@ -551,13 +629,20 @@ impl AppController {
         } else {
             SetupStatus::Idle
         };
+        let polish_status = if s.engine == DictationEngine::Local {
+            PolishStatusCell::global().status()
+        } else {
+            PolishStatus::Unknown
+        };
         let local_unsupported = support::unsupported_reason(&s);
-        let local_warning =
-            if local_setup_status == SetupStatus::Idle && local_unsupported.is_none() {
-                self.build_provider(&s).readiness_warning()
-            } else {
-                None
-            };
+        let local_warning = if local_setup_status == SetupStatus::Idle
+            && local_unsupported.is_none()
+            && !matches!(polish_status, PolishStatus::Loading(_))
+        {
+            self.build_provider(&s).readiness_warning()
+        } else {
+            None
+        };
 
         tray::update(tray::TraySnapshot {
             icon_state,
@@ -569,6 +654,7 @@ impl AppController {
             local_unsupported,
             local_warning,
             local_setup_status,
+            polish_status,
         });
     }
 
@@ -698,7 +784,11 @@ impl AppController {
             );
             return;
         }
-        if s.engine == DictationEngine::Local && LocalSetupManager::global().is_running() {
+        // Only what transcription itself needs can block dictation; Splash may still be loading.
+        if s.engine == DictationEngine::Local
+            && LocalSetupManager::global().is_running()
+            && !CohereMetalProvider::from_settings(&s).can_transcribe()
+        {
             self.clear_starting_on_failure(run_seq);
             overlay::show_notice(
                 "Setting up Local Mode…".into(),
@@ -940,7 +1030,13 @@ impl AppController {
             s.sound_volume,
             ChimeKind::Stop,
         );
-        overlay::show_polishing();
+        let will_polish = s.engine == DictationEngine::Cloud
+            || PolishStatusCell::global().status() == PolishStatus::Ready;
+        overlay::show_polishing(if will_polish {
+            "Polishing…"
+        } else {
+            "Transcribing…"
+        });
         tray::set_icon_state(tray::TrayIconState::Polishing, None);
 
         let ctrl = Arc::clone(self);
@@ -1026,7 +1122,7 @@ impl AppController {
                         );
                     } else {
                         record.outcome = DictationOutcome::Empty;
-                        overlay::hide();
+                        ctrl.dismiss_dictation_overlay();
                     }
                     record.log_and_persist();
                     ctrl.warm_asr();
@@ -1040,7 +1136,7 @@ impl AppController {
                         return;
                     }
                     record.outcome = DictationOutcome::Cancelled;
-                    overlay::hide();
+                    ctrl.dismiss_dictation_overlay();
                     record.log_and_persist();
                     tray::set_icon_state(tray::TrayIconState::Idle, None);
                     return;
@@ -1069,7 +1165,7 @@ impl AppController {
                                 return;
                             }
                             record.outcome = DictationOutcome::Empty;
-                            overlay::hide();
+                            ctrl.dismiss_dictation_overlay();
                         } else {
                             record.set_transcript(&final_text, s.log_transcript_text);
                             record
@@ -1098,7 +1194,7 @@ impl AppController {
                                 Ok(()) => {
                                     record.outcome = DictationOutcome::Success;
                                     if owns_ui {
-                                        overlay::hide();
+                                        ctrl.dismiss_dictation_overlay();
                                     }
                                 }
                                 Err(err) => {
@@ -1272,7 +1368,7 @@ impl AppController {
         {
             hk.set_cancel_enabled(false);
         }
-        overlay::hide();
+        self.dismiss_dictation_overlay();
         if rewarm {
             self.warm_asr();
         }
@@ -1318,8 +1414,13 @@ impl AppController {
                         );
                     }
                     DictationEngine::Local => {
-                        self.ensure_local_setup(Some(format!("Switched to {}", engine.label())));
+                        self.ensure_local_setup(None);
                         self.refresh_tray();
+                        overlay::show_notice(
+                            format!("Switched to {}", engine.label()),
+                            overlay::NoticeKind::Warning,
+                            s.overlay_position,
+                        );
                     }
                 }
             }
@@ -1349,12 +1450,30 @@ impl AppController {
                 });
             }
             tray::TrayAction::RetryLocalSetup => {
-                LocalSetupManager::global().cancel();
-                self.ensure_local_setup(Some("Local Mode ready".into()));
-                self.refresh_tray();
+                let ctrl = Arc::clone(self);
+                self.rt.spawn_blocking(move || {
+                    // Stop a hung Splash first, or the retry would keep waiting on it.
+                    LocalSetupManager::global().cancel();
+                    SplashManager::global().shutdown();
+                    let s = ctrl.settings_snapshot();
+                    let endpoint = s.effective_splash_base_url();
+                    if !s.uses_managed_splash()
+                        && !ctrl
+                            .rt
+                            .block_on(SplashManager::is_endpoint_reachable(&endpoint))
+                    {
+                        // Vibo can't restart a custom server, so just report it again.
+                        PolishStatusCell::global()
+                            .set_unavailable("The polishing server isn't responding");
+                        return;
+                    }
+                    ctrl.ensure_local_setup(Some("Local Mode ready".into()));
+                    ctrl.refresh_tray();
+                });
             }
             tray::TrayAction::CancelLocalSetup => {
                 LocalSetupManager::global().cancel();
+                PolishStatusCell::global().reset();
                 self.refresh_tray();
             }
             tray::TrayAction::OpenCustomVocabularyDialog => {
@@ -1625,6 +1744,30 @@ mod tests {
         let joined = handle.await;
         assert!(joined.is_err() && joined.unwrap_err().is_cancelled());
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn background_notices_wait_for_the_active_dictation() {
+        let rt = tokio::runtime::Handle::current();
+        let ctrl = AppController::new(rt, Settings::default(), None);
+        let deferred = || {
+            let st = ctrl.state.lock().unwrap();
+            st.deferred_notice.as_ref().map(|(msg, _)| msg.clone())
+        };
+
+        ctrl.notify_when_idle("shown now", overlay::NoticeKind::Warning);
+        assert_eq!(deferred(), None);
+
+        ctrl.state.lock().unwrap().polishing = Some(PolishingTask {
+            run_seq: 1,
+            abort: None,
+        });
+        ctrl.notify_when_idle("held back", overlay::NoticeKind::Warning);
+        assert_eq!(deferred().as_deref(), Some("held back"));
+
+        assert!(ctrl.finish_polishing_state(1));
+        ctrl.dismiss_dictation_overlay();
+        assert_eq!(deferred(), None);
     }
 
     #[tokio::test]
