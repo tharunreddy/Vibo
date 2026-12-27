@@ -211,7 +211,8 @@ pub struct Settings {
     pub post_process_prompt: String,
     /// `handy-keys` binding string, e.g. `"option_right"` or `"option+space"`.
     pub shortcut: String,
-    /// Second shortcut that toggles recording, then pastes and presses Enter. Empty = off.
+    /// Second shortcut that toggles recording; ending with it presses Enter after pasting.
+    /// Empty = off.
     pub submit_shortcut: String,
     pub shortcut_activation: ShortcutActivation,
     pub hold_threshold_ms: u64,

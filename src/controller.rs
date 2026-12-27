@@ -27,8 +27,6 @@ use tracing::Instrument;
 
 struct ActiveSession {
     run_seq: u64,
-    /// Started by the submit shortcut: press Enter after pasting.
-    submit: bool,
     started_at: Instant,
     capture: ActiveCapture,
     asr: Arc<Mutex<Option<Box<dyn AsrSession>>>>,
@@ -39,7 +37,6 @@ struct ActiveSession {
 
 struct StartingSession {
     run_seq: u64,
-    submit: bool,
     cancelled: bool,
     released_at: Option<Instant>,
 }
@@ -66,6 +63,68 @@ impl State {
     fn is_dictating(&self) -> bool {
         self.starting.is_some() || self.recording.is_some() || self.polishing.is_some()
     }
+
+    /// Decides what a press of `slot` does. Either shortcut can end a recording, whichever one
+    /// started it, and the one that ends it decides whether Enter follows the paste.
+    fn on_press(&mut self, slot: ShortcutSlot, activation: ShortcutActivation) -> PressOutcome {
+        if self.polishing.is_some() || self.starting.is_some() {
+            return PressOutcome::Ignore;
+        }
+        let submit = slot == ShortcutSlot::Submit;
+        if self.recording.is_some() {
+            if !submit && activation == ShortcutActivation::HoldOrToggle && !self.toggled_on {
+                return PressOutcome::Ignore;
+            }
+            self.toggled_on = false;
+            return PressOutcome::Stop { submit };
+        }
+        // The submit shortcut always toggles, whatever the main shortcut's activation mode is.
+        let toggles = submit || activation == ShortcutActivation::Toggle;
+        let run_seq = telemetry::next_run_seq();
+        self.toggled_on = toggles;
+        self.press_started_at = (!toggles).then(Instant::now);
+        self.starting = Some(StartingSession {
+            run_seq,
+            cancelled: false,
+            released_at: None,
+        });
+        PressOutcome::Start { run_seq }
+    }
+
+    /// Handles release of the main shortcut; returns true if it ends the recording.
+    fn on_dictate_release(&mut self, activation: ShortcutActivation, threshold: Duration) -> bool {
+        // Only the press that started a hold can end it by being released.
+        let Some(pressed_at) = self.press_started_at else {
+            return false;
+        };
+        if let Some(starting) = self.starting.as_mut() {
+            // Record release while audio/ASR is still starting so `start_dictation`
+            // reconciles PushToTalk / HoldOrToggle without wedging the state machine.
+            starting.released_at.get_or_insert_with(Instant::now);
+            return false;
+        }
+        self.press_started_at = None;
+        if self.recording.is_none() {
+            return false;
+        }
+        match activation {
+            ShortcutActivation::PushToTalk => true,
+            ShortcutActivation::Toggle => false,
+            ShortcutActivation::HoldOrToggle => {
+                let held = pressed_at.elapsed() >= threshold;
+                // Short tap: stay recording until next press!
+                self.toggled_on = !held;
+                held
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PressOutcome {
+    Ignore,
+    Start { run_seq: u64 },
+    Stop { submit: bool },
 }
 
 pub struct AppController {
@@ -666,144 +725,34 @@ impl AppController {
     pub fn handle_hotkey(self: &Arc<Self>, action: HotkeyAction) {
         match action {
             HotkeyAction::CancelPressed => self.cancel_current(),
-            HotkeyAction::SubmitToggled => {
-                let start_run_seq = {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.polishing.is_some() || st.starting.is_some() {
-                        return;
-                    }
-                    match st.recording.as_ref() {
-                        // The shortcut that started a recording is the only one that ends it.
-                        Some(active) if !active.submit => return,
-                        Some(_) => None,
-                        None => {
-                            let seq = telemetry::next_run_seq();
-                            st.press_started_at = None;
-                            st.toggled_on = true;
-                            st.starting = Some(StartingSession {
-                                run_seq: seq,
-                                submit: true,
-                                cancelled: false,
-                                released_at: None,
-                            });
-                            Some(seq)
-                        }
-                    }
-                };
-                match start_run_seq {
-                    Some(run_seq) => self.start_dictation(run_seq, true),
-                    None => self.stop_and_transcribe(),
-                }
-            }
-            HotkeyAction::DictatePressed => {
-                let s = self.settings_snapshot();
-                let mut start_run_seq = None;
-                let mut should_stop = false;
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.polishing.is_some()
-                        || st.starting.is_some()
-                        || st.recording.as_ref().is_some_and(|r| r.submit)
-                    {
-                        return;
-                    }
-                    match s.shortcut_activation {
-                        ShortcutActivation::PushToTalk => {
-                            if st.recording.is_none() {
-                                let seq = telemetry::next_run_seq();
-                                st.press_started_at = Some(Instant::now());
-                                st.starting = Some(StartingSession {
-                                    run_seq: seq,
-                                    submit: false,
-                                    cancelled: false,
-                                    released_at: None,
-                                });
-                                start_run_seq = Some(seq);
-                            }
-                        }
-                        ShortcutActivation::Toggle => {
-                            if st.recording.is_some() {
-                                should_stop = true;
-                            } else {
-                                let seq = telemetry::next_run_seq();
-                                st.toggled_on = true;
-                                st.starting = Some(StartingSession {
-                                    run_seq: seq,
-                                    submit: false,
-                                    cancelled: false,
-                                    released_at: None,
-                                });
-                                start_run_seq = Some(seq);
-                            }
-                        }
-                        ShortcutActivation::HoldOrToggle => {
-                            if st.recording.is_some() && st.toggled_on {
-                                st.toggled_on = false;
-                                should_stop = true;
-                            } else if st.recording.is_none() {
-                                let seq = telemetry::next_run_seq();
-                                st.press_started_at = Some(Instant::now());
-                                st.toggled_on = false;
-                                st.starting = Some(StartingSession {
-                                    run_seq: seq,
-                                    submit: false,
-                                    cancelled: false,
-                                    released_at: None,
-                                });
-                                start_run_seq = Some(seq);
-                            }
-                        }
-                    }
-                }
-                if let Some(run_seq) = start_run_seq {
-                    self.start_dictation(run_seq, false);
-                } else if should_stop {
-                    self.stop_and_transcribe();
-                }
-            }
+            HotkeyAction::SubmitToggled => self.handle_press(ShortcutSlot::Submit),
+            HotkeyAction::DictatePressed => self.handle_press(ShortcutSlot::Dictate),
             HotkeyAction::DictateReleased => {
                 let s = self.settings_snapshot();
                 let threshold = Duration::from_millis(s.hold_threshold_ms);
-                let mut should_stop = false;
-                {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.starting.as_ref().is_some_and(|s| s.submit)
-                        || st.recording.as_ref().is_some_and(|r| r.submit)
-                    {
-                        return;
-                    }
-                    if let Some(starting) = st.starting.as_mut() {
-                        // Record release while audio/ASR is still starting so `start_dictation`
-                        // reconciles PushToTalk / HoldOrToggle without wedging the state machine.
-                        starting.released_at.get_or_insert_with(Instant::now);
-                        return;
-                    }
-                    if st.recording.is_none() {
-                        st.press_started_at = None;
-                        return;
-                    }
-                    match s.shortcut_activation {
-                        ShortcutActivation::PushToTalk => {
-                            st.press_started_at = None;
-                            should_stop = true;
-                        }
-                        ShortcutActivation::Toggle => {}
-                        ShortcutActivation::HoldOrToggle => {
-                            if let Some(pressed_at) = st.press_started_at.take() {
-                                if pressed_at.elapsed() >= threshold {
-                                    should_stop = true;
-                                } else {
-                                    // Short tap: stay recording until next press!
-                                    st.toggled_on = true;
-                                }
-                            }
-                        }
-                    }
-                }
+                let should_stop = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_dictate_release(s.shortcut_activation, threshold);
                 if should_stop {
-                    self.stop_and_transcribe();
+                    self.stop_and_transcribe(false);
                 }
             }
+        }
+    }
+
+    fn handle_press(self: &Arc<Self>, slot: ShortcutSlot) {
+        let activation = self.settings_snapshot().shortcut_activation;
+        let outcome = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_press(slot, activation);
+        match outcome {
+            PressOutcome::Ignore => {}
+            PressOutcome::Start { run_seq } => self.start_dictation(run_seq),
+            PressOutcome::Stop { submit } => self.stop_and_transcribe(submit),
         }
     }
 
@@ -816,7 +765,7 @@ impl AppController {
         }
     }
 
-    fn start_dictation(self: &Arc<Self>, run_seq: u64, submit: bool) {
+    fn start_dictation(self: &Arc<Self>, run_seq: u64) {
         let s = self.settings_snapshot();
         if s.engine == DictationEngine::Local
             && let Some(reason) = support::unsupported_reason(&s)
@@ -990,7 +939,6 @@ impl AppController {
                     Some(entry) if entry.run_seq == run_seq && !entry.cancelled => {
                         st.recording = Some(ActiveSession {
                             run_seq,
-                            submit,
                             started_at,
                             capture,
                             asr: asr_slot,
@@ -1041,12 +989,13 @@ impl AppController {
             }
 
             if should_stop_immediately {
-                ctrl.stop_and_transcribe();
+                ctrl.stop_and_transcribe(false);
             }
         });
     }
 
-    fn stop_and_transcribe(self: &Arc<Self>) {
+    /// Ends the recording and pastes the transcript; `submit` also presses Enter.
+    fn stop_and_transcribe(self: &Arc<Self>, submit: bool) {
         let stop_requested_at = Instant::now();
         let active = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1063,7 +1012,7 @@ impl AppController {
         };
         let run_seq = active.run_seq;
         // Enter must only reach the app the user was in when they stopped dictating.
-        let submit_target = active.submit.then(paste::frontmost_app_pid).flatten();
+        let submit_target = submit.then(paste::frontmost_app_pid).flatten();
 
         // Signal consumer immediately so audio draining & resampler flush start in parallel
         // with Tokio task scheduling (zero CoreAudio HAL teardown on the stop critical path).
@@ -1225,11 +1174,11 @@ impl AppController {
                             has_last_transcript = Some(true);
                             let paste_start = Instant::now();
                             let mut paste_text = final_text;
-                            if s.append_trailing_space && !active.submit {
+                            if s.append_trailing_space && !submit {
                                 paste_text.push(' ');
                             }
                             let preserve = s.preserve_clipboard;
-                            let paste_res = if active.submit {
+                            let paste_res = if submit {
                                 paste::paste_for_submit_async(paste_text, preserve)
                                     .await
                                     .map(Some)
@@ -1874,7 +1823,6 @@ mod tests {
             st.press_started_at = Some(pressed_at);
             st.starting = Some(StartingSession {
                 run_seq: 7,
-                submit: false,
                 cancelled: false,
                 released_at: None,
             });
@@ -1887,34 +1835,76 @@ mod tests {
         assert!(st.starting.as_ref().unwrap().released_at.is_some());
     }
 
-    #[tokio::test]
-    async fn other_shortcut_is_ignored_while_a_dictation_is_starting() {
-        let rt = tokio::runtime::Handle::current();
-        let settings = Settings {
-            shortcut_activation: ShortcutActivation::PushToTalk,
-            ..Default::default()
-        };
-        let ctrl = AppController::new(rt, settings, None);
-        for (submit, actions) in [
-            (
-                true,
-                vec![HotkeyAction::DictatePressed, HotkeyAction::DictateReleased],
-            ),
-            (false, vec![HotkeyAction::SubmitToggled]),
+    #[test]
+    fn shortcuts_are_ignored_while_the_other_ones_dictation_is_starting() {
+        let mut st = State::default();
+        let press = st.on_press(ShortcutSlot::Submit, ShortcutActivation::PushToTalk);
+        assert!(matches!(press, PressOutcome::Start { .. }));
+        for slot in [ShortcutSlot::Dictate, ShortcutSlot::Submit] {
+            let press = st.on_press(slot, ShortcutActivation::PushToTalk);
+            assert_eq!(press, PressOutcome::Ignore);
+        }
+        assert!(!st.on_dictate_release(ShortcutActivation::PushToTalk, Duration::ZERO));
+        assert!(st.starting.unwrap().released_at.is_none());
+    }
+
+    /// Moves a starting dictation to recording, as `start_dictation` does once audio is open.
+    fn begin_recording(st: &mut State) {
+        let run_seq = st.starting.take().unwrap().run_seq;
+        st.recording = Some(ActiveSession {
+            run_seq,
+            started_at: Instant::now(),
+            capture: ActiveCapture::idle(),
+            asr: Arc::new(Mutex::new(None)),
+            provider_id: "test",
+            model: String::new(),
+            mode: "test",
+        });
+    }
+
+    #[test]
+    fn the_shortcut_that_ends_a_recording_decides_whether_enter_is_pressed() {
+        use ShortcutActivation::{HoldOrToggle, PushToTalk, Toggle};
+        use ShortcutSlot::{Dictate, Submit};
+        let tap = Duration::from_secs(60);
+        for (activation, start, end) in [
+            (Toggle, Dictate, Dictate),
+            (Toggle, Dictate, Submit),
+            (Toggle, Submit, Dictate),
+            (Toggle, Submit, Submit),
+            (HoldOrToggle, Dictate, Dictate),
+            (HoldOrToggle, Dictate, Submit),
+            (HoldOrToggle, Submit, Dictate),
+            (HoldOrToggle, Submit, Submit),
+            (PushToTalk, Submit, Dictate),
+            (PushToTalk, Submit, Submit),
         ] {
-            ctrl.state.lock().unwrap().starting = Some(StartingSession {
-                run_seq: 7,
-                submit,
-                cancelled: false,
-                released_at: None,
-            });
-            for action in actions {
-                ctrl.handle_hotkey(action);
-            }
-            let st = ctrl.state.lock().unwrap();
-            let starting = st.starting.as_ref().unwrap();
-            assert_eq!((starting.run_seq, starting.submit), (7, submit));
-            assert!(starting.released_at.is_none());
+            let case = format!("{activation:?}: {start:?} then {end:?}");
+            let mut st = State::default();
+            let press = st.on_press(start, activation);
+            assert!(matches!(press, PressOutcome::Start { .. }), "{case}");
+            begin_recording(&mut st);
+            // Releasing after a tap keeps recording; a stray release never ends a submit start.
+            assert!(!st.on_dictate_release(activation, tap), "{case}");
+            let submit = end == Submit;
+            assert_eq!(
+                st.on_press(end, activation),
+                PressOutcome::Stop { submit },
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn releasing_a_hold_still_ends_the_recording() {
+        for activation in [
+            ShortcutActivation::PushToTalk,
+            ShortcutActivation::HoldOrToggle,
+        ] {
+            let mut st = State::default();
+            st.on_press(ShortcutSlot::Dictate, activation);
+            begin_recording(&mut st);
+            assert!(st.on_dictate_release(activation, Duration::ZERO));
         }
     }
 

@@ -947,7 +947,7 @@ fn populate_menu_items(
     submit_menu.setAutoenablesItems(false);
     submit_menu.addItem(&make_header(
         mtm,
-        "Tap to start, tap again to paste and send",
+        "Tap to start; tap to stop, paste and send",
     ));
     submit_menu.addItem(&NSMenuItem::separatorItem(mtm));
     for (title, tag, checked) in [

@@ -2,6 +2,12 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.7.1] - 2026-12-27
+
+### Changed
+
+- **The shortcut that ends a recording decides whether Enter is pressed** — Either shortcut can now end a recording, whichever one started it: `Right ⌥` only pastes, `Right ⌘` pastes and presses Enter. Previously the shortcut that started it decided, and the other was ignored.
+
 ## [1.7.0] - 2026-12-27
 
 ### Added

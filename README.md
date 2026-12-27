@@ -92,6 +92,7 @@ Focus any text field and use **`Right ⌥`** (default):
 - **Hold** (> 300 ms) and speak, then **release** to transcribe and paste.
 - **Tap** to start hands-free recording, then **tap again** to stop and paste.
 - Or tap **`Right ⌘`** to start and tap it again to stop, paste, and **press Enter** — for chat boxes and terminals. Only a quick tap on its own counts, so combos like `⌘C` still work.
+- **The shortcut that ends a recording decides** whether Enter is pressed, whichever one started it: finish with `Right ⌥` to only paste, or `Right ⌘` to paste and press Enter.
 - Press **`Esc`** (or click **`×`** on the floating pill) at any time to cancel.
 
 ---
@@ -185,7 +186,7 @@ Most options can be configured directly from the menu bar; advanced options can 
 | `local_splash_model` | `string` | `"unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M"` | Splash model ID used for local post-processing (legacy `local_kapitsa_*` keys in `settings.json` are ignored in favor of Splash defaults). |
 | `post_process_prompt` | `string` | *(Handy Optimized 200T + `{{vocabulary}}`)* | System prompt sent to Splash for local post-processing (editable from the menu bar). Include `{{vocabulary}}` where custom vocabulary entries should be injected (omitted cleanly when empty). |
 | `shortcut` | `string` | `"option_right"` | `handy-keys` binding string (e.g. `"option+space"`, `"option_right"`, `"command_right"`). |
-| `submit_shortcut` | `string` | `"command_right"` | Second shortcut that toggles recording, then pastes and presses Enter. `""` turns it off; so does a binding that clashes with `shortcut`. |
+| `submit_shortcut` | `string` | `"command_right"` | Second shortcut that toggles recording. Ending a recording with it pastes and presses Enter, whichever shortcut started it. `""` turns it off; so does a binding that clashes with `shortcut`. |
 | `shortcut_activation` | `string` | `"hold_or_toggle"` | `"hold_or_toggle"`, `"push_to_talk"`, or `"toggle"`. |
 | `hold_threshold_ms` | `number` | `300` | Hold duration (ms) distinguishing hold vs. tap in `hold_or_toggle` mode. |
 | `microphone` | `string \| null` | `null` | Exact input device name, or `null` for System Default. |

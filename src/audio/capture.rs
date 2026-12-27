@@ -136,6 +136,18 @@ pub struct ActiveCapture {
 }
 
 impl ActiveCapture {
+    /// A capture with no stream behind it, for state machine tests.
+    #[cfg(test)]
+    pub fn idle() -> Self {
+        Self {
+            device_name: String::new(),
+            stream: None,
+            accepting_audio: Arc::new(AtomicBool::new(false)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            consumer_thread: None,
+        }
+    }
+
     pub fn start(
         preferred_mic: Option<&str>,
         started_at: Instant,
