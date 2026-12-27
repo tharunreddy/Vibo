@@ -2,6 +2,18 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.7.0] - 2026-12-27
+
+### Added
+
+- **Paste + Enter shortcut** — Tap `Right ⌘` to start dictating and tap it again to paste the transcript and press Enter. Only a quick tap on its own counts, so combos like `⌘C` still work. Change it or turn it off under **Paste + Enter Shortcut** in the menu (`submit_shortcut` in `settings.json`).
+- **Enter waits for the paste** — Enter is pressed only after the target app reads the pasted text. If it doesn't within 1.5 s, or you switch apps first, Vibo leaves the text unsent and says so.
+- **`enter_sent` in `transcriptions.jsonl`** — Records whether Enter was pressed.
+
+### Changed
+
+- **New default shortcut** — `Right ⌥` replaces `Right ⌥ + Right ⌘`, which is no longer a preset. Saved shortcuts are kept.
+
 ## [1.6.0] - 2026-12-23
 
 ### Added

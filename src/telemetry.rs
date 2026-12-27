@@ -353,6 +353,9 @@ pub struct DictationRecord {
     pub stop_to_final_ms: Option<f64>,
     pub paste_ms: Option<f64>,
     pub stop_to_paste_ms: Option<f64>,
+    /// Whether Enter was pressed after pasting; absent for the paste-only shortcut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enter_sent: Option<bool>,
     pub transcript_chars: usize,
     pub transcript_words: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -392,6 +395,7 @@ impl DictationRecord {
             stop_to_final_ms: None,
             paste_ms: None,
             stop_to_paste_ms: None,
+            enter_sent: None,
             transcript_chars: 0,
             transcript_words: 0,
             transcript: None,
@@ -449,6 +453,7 @@ impl DictationRecord {
             stop_to_final_ms = ?self.stop_to_final_ms,
             paste_ms = ?self.paste_ms,
             stop_to_paste_ms = ?self.stop_to_paste_ms,
+            enter_sent = ?self.enter_sent,
             chars = self.transcript_chars,
             words = self.transcript_words,
             error = ?self.error,

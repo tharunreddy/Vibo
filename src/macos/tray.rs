@@ -3,7 +3,7 @@
 
 use crate::asr::gemini_live::GEMINI_MAX_CUSTOM_VOCABULARY;
 use crate::audio::capture;
-use crate::hotkeys;
+use crate::hotkeys::{self, ShortcutSlot};
 use crate::local::polish_status::PolishStatus;
 use crate::local::setup::SetupStatus;
 use crate::local::support::LocalUnsupported;
@@ -49,8 +49,8 @@ pub enum TrayAction {
     RetryLocalSetup,
     CancelLocalSetup,
     SelectMicrophone(Option<String>),
-    SetShortcut(String),
-    RecordShortcutInteractive,
+    SetShortcut(ShortcutSlot, String),
+    RecordShortcutInteractive(ShortcutSlot),
     SetActivation(ShortcutActivation),
     SetOverlayPosition(OverlayPosition),
     ToggleSoundFeedback,
@@ -98,7 +98,6 @@ const TAG_ENGINE_CLOUD: isize = 3;
 const TAG_ENGINE_LOCAL: isize = 4;
 const TAG_MIC_DEFAULT: isize = 5;
 const TAG_RECORD_SHORTCUT: isize = 6;
-const TAG_PRESET_R_OPT_CMD: isize = 7;
 const TAG_PRESET_OPT_SPACE: isize = 8;
 const TAG_PRESET_R_OPT: isize = 9;
 const TAG_PRESET_R_CMD: isize = 10;
@@ -118,6 +117,10 @@ const TAG_MIC_SUBMENU: isize = 28;
 const TAG_POST_PROCESS_PROMPT: isize = 29;
 const TAG_RETRY_LOCAL_SETUP: isize = 30;
 const TAG_CANCEL_LOCAL_SETUP: isize = 31;
+const TAG_SUBMIT_RECORD: isize = 32;
+const TAG_SUBMIT_R_CMD: isize = 33;
+const TAG_SUBMIT_R_OPT: isize = 34;
+const TAG_SUBMIT_OFF: isize = 35;
 const TAG_API_KEY: isize = 20;
 const TAG_PERMISSIONS: isize = 21;
 const TAG_OPEN_SETTINGS: isize = 22;
@@ -198,11 +201,14 @@ define_class!(
                 TAG_RETRY_LOCAL_SETUP => Some(TrayAction::RetryLocalSetup),
                 TAG_CANCEL_LOCAL_SETUP => Some(TrayAction::CancelLocalSetup),
                 TAG_MIC_DEFAULT => Some(TrayAction::SelectMicrophone(None)),
-                TAG_RECORD_SHORTCUT => Some(TrayAction::RecordShortcutInteractive),
-                TAG_PRESET_R_OPT_CMD => Some(TrayAction::SetShortcut("option_right+command_right".into())),
-                TAG_PRESET_OPT_SPACE => Some(TrayAction::SetShortcut("option+space".into())),
-                TAG_PRESET_R_OPT => Some(TrayAction::SetShortcut("option_right".into())),
-                TAG_PRESET_R_CMD => Some(TrayAction::SetShortcut("command_right".into())),
+                TAG_RECORD_SHORTCUT => Some(TrayAction::RecordShortcutInteractive(ShortcutSlot::Dictate)),
+                TAG_PRESET_OPT_SPACE => Some(TrayAction::SetShortcut(ShortcutSlot::Dictate, "option+space".into())),
+                TAG_PRESET_R_OPT => Some(TrayAction::SetShortcut(ShortcutSlot::Dictate, "option_right".into())),
+                TAG_PRESET_R_CMD => Some(TrayAction::SetShortcut(ShortcutSlot::Dictate, "command_right".into())),
+                TAG_SUBMIT_RECORD => Some(TrayAction::RecordShortcutInteractive(ShortcutSlot::Submit)),
+                TAG_SUBMIT_R_CMD => Some(TrayAction::SetShortcut(ShortcutSlot::Submit, "command_right".into())),
+                TAG_SUBMIT_R_OPT => Some(TrayAction::SetShortcut(ShortcutSlot::Submit, "option_right".into())),
+                TAG_SUBMIT_OFF => Some(TrayAction::SetShortcut(ShortcutSlot::Submit, String::new())),
                 TAG_ACT_HOLD_OR_TOGGLE => Some(TrayAction::SetActivation(ShortcutActivation::HoldOrToggle)),
                 TAG_ACT_PTT => Some(TrayAction::SetActivation(ShortcutActivation::PushToTalk)),
                 TAG_ACT_TOGGLE => Some(TrayAction::SetActivation(ShortcutActivation::Toggle)),
@@ -312,6 +318,15 @@ fn make_header(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
     };
     item.setEnabled(false);
     item
+}
+
+/// Display name of a shortcut, or "Off" when it is unset.
+fn shortcut_label(binding: &str) -> String {
+    if binding.trim().is_empty() {
+        "Off".into()
+    } else {
+        settings::format_shortcut_display(binding)
+    }
 }
 
 fn build_mic_submenu(
@@ -861,13 +876,12 @@ fn populate_menu_items(
     sc_menu.addItem(&make_header(mtm, "Presets"));
     sc_menu.addItem(&make_item(
         mtm,
-        "Right ⌥ + Right ⌘ (Default)",
+        "Right ⌥ (Default)",
         "",
-        TAG_PRESET_R_OPT_CMD,
+        TAG_PRESET_R_OPT,
         t,
         true,
-        s.shortcut
-            .eq_ignore_ascii_case("option_right+command_right"),
+        s.shortcut.eq_ignore_ascii_case("option_right"),
     ));
     sc_menu.addItem(&make_item(
         mtm,
@@ -877,15 +891,6 @@ fn populate_menu_items(
         t,
         true,
         s.shortcut.eq_ignore_ascii_case("option+space"),
-    ));
-    sc_menu.addItem(&make_item(
-        mtm,
-        "Right ⌥",
-        "",
-        TAG_PRESET_R_OPT,
-        t,
-        true,
-        s.shortcut.eq_ignore_ascii_case("option_right"),
     ));
     sc_menu.addItem(&make_item(
         mtm,
@@ -935,6 +940,39 @@ fn populate_menu_items(
     sc_root.setEnabled(true);
     sc_root.setSubmenu(Some(&sc_menu));
     menu.addItem(&sc_root);
+
+    // Paste + Enter shortcut submenu
+    let submit = s.submit_shortcut.trim();
+    let submit_menu = NSMenu::new(mtm);
+    submit_menu.setAutoenablesItems(false);
+    submit_menu.addItem(&make_header(
+        mtm,
+        "Tap to start, tap again to paste and send",
+    ));
+    submit_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for (title, tag, checked) in [
+        ("Record New Shortcut…", TAG_SUBMIT_RECORD, false),
+        (
+            "Right ⌘ (Default)",
+            TAG_SUBMIT_R_CMD,
+            submit.eq_ignore_ascii_case("command_right"),
+        ),
+        (
+            "Right ⌥",
+            TAG_SUBMIT_R_OPT,
+            submit.eq_ignore_ascii_case("option_right"),
+        ),
+        ("Off", TAG_SUBMIT_OFF, submit.is_empty()),
+    ] {
+        submit_menu.addItem(&make_item(mtm, title, "", tag, t, true, checked));
+    }
+    let submit_root = make_header(
+        mtm,
+        &format!("Paste + Enter Shortcut ({})", shortcut_label(submit)),
+    );
+    submit_root.setEnabled(true);
+    submit_root.setSubmenu(Some(&submit_menu));
+    menu.addItem(&submit_root);
 
     // Overlay & Sound submenu
     let prefs_menu = NSMenu::new(mtm);
@@ -1249,8 +1287,8 @@ pub fn prompt_record_shortcut_on_main(
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str("Record New Shortcut"));
         alert.setInformativeText(&NSString::from_str(&format!(
-            "Press and release your desired key or modifier combination (e.g. Right ⌥ + Right ⌘).\nCurrent: {}\nPress Esc to cancel.",
-            settings::format_shortcut_display(&current)
+            "Press and release your desired key or modifier combination (e.g. Right ⌥ or ⌃ + Space).\nCurrent: {}\nPress Esc to cancel.",
+            shortcut_label(&current)
         )));
         alert.addButtonWithTitle(&NSString::from_str("Cancel"));
 

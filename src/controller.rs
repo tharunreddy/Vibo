@@ -6,7 +6,7 @@ use crate::asr::gemini_live::GeminiLiveProvider;
 use crate::asr::{AsrProvider, AsrSession};
 use crate::audio::capture::{ActiveCapture, TARGET_SAMPLE_RATE};
 use crate::audio::sound::{self, ChimeKind};
-use crate::hotkeys::{self, HotkeyAction, HotkeyService};
+use crate::hotkeys::{self, HotkeyAction, HotkeyService, ShortcutSlot};
 use crate::local::cohere_helper::CohereHelperManager;
 use crate::local::polish_status::{PolishStatus, PolishStatusCell};
 use crate::local::setup::{LocalSetupManager, SetupEvent, SetupStatus};
@@ -27,6 +27,8 @@ use tracing::Instrument;
 
 struct ActiveSession {
     run_seq: u64,
+    /// Started by the submit shortcut: press Enter after pasting.
+    submit: bool,
     started_at: Instant,
     capture: ActiveCapture,
     asr: Arc<Mutex<Option<Box<dyn AsrSession>>>>,
@@ -37,6 +39,7 @@ struct ActiveSession {
 
 struct StartingSession {
     run_seq: u64,
+    submit: bool,
     cancelled: bool,
     released_at: Option<Instant>,
 }
@@ -527,14 +530,14 @@ impl AppController {
             tracing::warn!("Accessibility permission not granted yet; deferring hotkey listener");
             return;
         }
-        let binding = self.settings_snapshot().shortcut;
+        let s = self.settings_snapshot();
         let weak = Arc::downgrade(self);
         let on_action = Arc::new(move |action: HotkeyAction| {
             if let Some(ctrl) = weak.upgrade() {
                 ctrl.handle_hotkey(action);
             }
         });
-        match HotkeyService::start(&binding, on_action) {
+        match HotkeyService::start(&s.shortcut, &s.submit_shortcut, on_action) {
             Ok(service) => {
                 *self.hotkeys.lock().unwrap_or_else(|e| e.into_inner()) = Some(service);
             }
@@ -556,9 +559,10 @@ impl AppController {
                     .unwrap_or_else(|e| e.into_inner())
                     .is_none();
                 let s = ctrl.settings_snapshot();
-                let needs_secure_input_poll = !hotkeys::is_modifier_only_shortcut(&s.shortcut);
+                let needs_secure_input_poll =
+                    hotkeys::needs_secure_input_watch(&s.shortcut, &s.submit_shortcut);
 
-                // When Accessibility is already granted and the shortcut is modifier-only
+                // When Accessibility is already granted and both shortcuts are modifier-only
                 // (immune to Secure Input), park with zero periodic wakeups until notified.
                 if !needs_accessibility_poll && !needs_secure_input_poll {
                     let cleared = {
@@ -621,7 +625,8 @@ impl AppController {
                 st.secure_input_active,
             )
         };
-        let secure_input_warning = sec_active && !hotkeys::is_modifier_only_shortcut(&s.shortcut);
+        let secure_input_warning =
+            sec_active && hotkeys::needs_secure_input_watch(&s.shortcut, &s.submit_shortcut);
         let api_key_missing =
             s.engine == DictationEngine::Cloud && s.effective_api_key().is_empty();
         let local_setup_status = if s.engine == DictationEngine::Local {
@@ -661,13 +666,45 @@ impl AppController {
     pub fn handle_hotkey(self: &Arc<Self>, action: HotkeyAction) {
         match action {
             HotkeyAction::CancelPressed => self.cancel_current(),
+            HotkeyAction::SubmitToggled => {
+                let start_run_seq = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.polishing.is_some() || st.starting.is_some() {
+                        return;
+                    }
+                    match st.recording.as_ref() {
+                        // The shortcut that started a recording is the only one that ends it.
+                        Some(active) if !active.submit => return,
+                        Some(_) => None,
+                        None => {
+                            let seq = telemetry::next_run_seq();
+                            st.press_started_at = None;
+                            st.toggled_on = true;
+                            st.starting = Some(StartingSession {
+                                run_seq: seq,
+                                submit: true,
+                                cancelled: false,
+                                released_at: None,
+                            });
+                            Some(seq)
+                        }
+                    }
+                };
+                match start_run_seq {
+                    Some(run_seq) => self.start_dictation(run_seq, true),
+                    None => self.stop_and_transcribe(),
+                }
+            }
             HotkeyAction::DictatePressed => {
                 let s = self.settings_snapshot();
                 let mut start_run_seq = None;
                 let mut should_stop = false;
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.polishing.is_some() || st.starting.is_some() {
+                    if st.polishing.is_some()
+                        || st.starting.is_some()
+                        || st.recording.as_ref().is_some_and(|r| r.submit)
+                    {
                         return;
                     }
                     match s.shortcut_activation {
@@ -677,6 +714,7 @@ impl AppController {
                                 st.press_started_at = Some(Instant::now());
                                 st.starting = Some(StartingSession {
                                     run_seq: seq,
+                                    submit: false,
                                     cancelled: false,
                                     released_at: None,
                                 });
@@ -691,6 +729,7 @@ impl AppController {
                                 st.toggled_on = true;
                                 st.starting = Some(StartingSession {
                                     run_seq: seq,
+                                    submit: false,
                                     cancelled: false,
                                     released_at: None,
                                 });
@@ -707,6 +746,7 @@ impl AppController {
                                 st.toggled_on = false;
                                 st.starting = Some(StartingSession {
                                     run_seq: seq,
+                                    submit: false,
                                     cancelled: false,
                                     released_at: None,
                                 });
@@ -716,7 +756,7 @@ impl AppController {
                     }
                 }
                 if let Some(run_seq) = start_run_seq {
-                    self.start_dictation(run_seq);
+                    self.start_dictation(run_seq, false);
                 } else if should_stop {
                     self.stop_and_transcribe();
                 }
@@ -727,6 +767,11 @@ impl AppController {
                 let mut should_stop = false;
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.starting.as_ref().is_some_and(|s| s.submit)
+                        || st.recording.as_ref().is_some_and(|r| r.submit)
+                    {
+                        return;
+                    }
                     if let Some(starting) = st.starting.as_mut() {
                         // Record release while audio/ASR is still starting so `start_dictation`
                         // reconciles PushToTalk / HoldOrToggle without wedging the state machine.
@@ -771,7 +816,7 @@ impl AppController {
         }
     }
 
-    fn start_dictation(self: &Arc<Self>, run_seq: u64) {
+    fn start_dictation(self: &Arc<Self>, run_seq: u64, submit: bool) {
         let s = self.settings_snapshot();
         if s.engine == DictationEngine::Local
             && let Some(reason) = support::unsupported_reason(&s)
@@ -945,6 +990,7 @@ impl AppController {
                     Some(entry) if entry.run_seq == run_seq && !entry.cancelled => {
                         st.recording = Some(ActiveSession {
                             run_seq,
+                            submit,
                             started_at,
                             capture,
                             asr: asr_slot,
@@ -1016,6 +1062,8 @@ impl AppController {
             active
         };
         let run_seq = active.run_seq;
+        // Enter must only reach the app the user was in when they stopped dictating.
+        let submit_target = active.submit.then(paste::frontmost_app_pid).flatten();
 
         // Signal consumer immediately so audio draining & resampler flush start in parallel
         // with Tokio task scheduling (zero CoreAudio HAL teardown on the stop critical path).
@@ -1177,23 +1225,47 @@ impl AppController {
                             has_last_transcript = Some(true);
                             let paste_start = Instant::now();
                             let mut paste_text = final_text;
-                            if s.append_trailing_space {
+                            if s.append_trailing_space && !active.submit {
                                 paste_text.push(' ');
                             }
                             let preserve = s.preserve_clipboard;
-                            let paste_res =
-                                paste::paste_at_cursor_async(paste_text, preserve).await;
+                            let paste_res = if active.submit {
+                                paste::paste_for_submit_async(paste_text, preserve)
+                                    .await
+                                    .map(Some)
+                            } else {
+                                paste::paste_at_cursor_async(paste_text, preserve)
+                                    .await
+                                    .map(|()| None)
+                            };
 
                             let paste_ms = telemetry::ms(paste_start.elapsed());
                             let total_ms = telemetry::ms(stop_requested_at.elapsed());
                             record.paste_ms = Some(paste_ms);
                             record.stop_to_paste_ms = Some(total_ms);
 
+                            // Press Enter while Esc can still abort this task.
+                            let paste_res = match paste_res {
+                                Ok(Some(pending)) => {
+                                    record.enter_sent =
+                                        Some(pending.press_enter(submit_target).await);
+                                    Ok(())
+                                }
+                                Ok(None) => Ok(()),
+                                Err(err) => Err(err),
+                            };
+
                             let owns_ui = ctrl.finish_polishing_state(active.run_seq);
                             match paste_res {
                                 Ok(()) => {
                                     record.outcome = DictationOutcome::Success;
-                                    if owns_ui {
+                                    if owns_ui && record.enter_sent == Some(false) {
+                                        overlay::show_notice(
+                                            "Pasted without pressing Enter".into(),
+                                            overlay::NoticeKind::Warning,
+                                            s.overlay_position,
+                                        );
+                                    } else if owns_ui {
                                         ctrl.dismiss_dictation_overlay();
                                     }
                                 }
@@ -1509,11 +1581,15 @@ impl AppController {
                 self.update_settings(|s| s.microphone = mic);
                 self.refresh_tray();
             }
-            tray::TrayAction::SetShortcut(binding) => {
-                self.apply_new_shortcut(binding);
+            tray::TrayAction::SetShortcut(slot, binding) => {
+                self.apply_new_shortcut(slot, binding);
             }
-            tray::TrayAction::RecordShortcutInteractive => {
-                let current = self.settings_snapshot().shortcut;
+            tray::TrayAction::RecordShortcutInteractive(slot) => {
+                let s = self.settings_snapshot();
+                let current = match slot {
+                    ShortcutSlot::Dictate => s.shortcut,
+                    ShortcutSlot::Submit => s.submit_shortcut,
+                };
                 if let Some(hk) = self
                     .hotkeys
                     .lock()
@@ -1533,7 +1609,7 @@ impl AppController {
                         hk.set_suspended(false);
                     }
                     if let Some(binding) = captured {
-                        ctrl.apply_new_shortcut(binding);
+                        ctrl.apply_new_shortcut(slot, binding);
                     }
                 });
             }
@@ -1631,9 +1707,17 @@ impl AppController {
         }
     }
 
-    fn apply_new_shortcut(&self, binding: String) {
-        if let Err(err) = hotkeys::validate_shortcut(&binding) {
+    fn apply_new_shortcut(&self, slot: ShortcutSlot, binding: String) {
+        if let Err(err) = hotkeys::parse_binding(slot, &binding) {
             tracing::warn!(binding = %binding, error = %err, "Rejected invalid shortcut");
+            return;
+        }
+        if clashes_with_other_shortcut(&self.settings_snapshot(), slot, &binding) {
+            tracing::warn!(binding = %binding, ?slot, "Rejected conflicting shortcut");
+            self.notify_when_idle(
+                "Clashes with your other shortcut",
+                overlay::NoticeKind::Warning,
+            );
             return;
         }
         if let Some(hk) = self
@@ -1641,7 +1725,7 @@ impl AppController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            && let Err(err) = hk.set_dictate_binding(&binding)
+            && let Err(err) = hk.set_binding(slot, &binding)
         {
             tracing::error!(binding = %binding, error = %err, "Failed to rebind shortcut");
             overlay::show_notice(
@@ -1651,9 +1735,19 @@ impl AppController {
             );
             return;
         }
-        self.update_settings(|s| s.shortcut = binding);
+        self.update_settings(|s| match slot {
+            ShortcutSlot::Dictate => s.shortcut = binding,
+            ShortcutSlot::Submit => s.submit_shortcut = binding,
+        });
         self.monitor_notify.notify_one();
         self.refresh_tray();
+    }
+}
+
+fn clashes_with_other_shortcut(s: &Settings, slot: ShortcutSlot, binding: &str) -> bool {
+    match slot {
+        ShortcutSlot::Dictate => hotkeys::shortcuts_conflict(binding, &s.submit_shortcut),
+        ShortcutSlot::Submit => hotkeys::shortcuts_conflict(&s.shortcut, binding),
     }
 }
 
@@ -1780,6 +1874,7 @@ mod tests {
             st.press_started_at = Some(pressed_at);
             st.starting = Some(StartingSession {
                 run_seq: 7,
+                submit: false,
                 cancelled: false,
                 released_at: None,
             });
@@ -1790,5 +1885,49 @@ mod tests {
         let st = ctrl.state.lock().unwrap();
         assert_eq!(st.press_started_at, Some(pressed_at));
         assert!(st.starting.as_ref().unwrap().released_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn other_shortcut_is_ignored_while_a_dictation_is_starting() {
+        let rt = tokio::runtime::Handle::current();
+        let settings = Settings {
+            shortcut_activation: ShortcutActivation::PushToTalk,
+            ..Default::default()
+        };
+        let ctrl = AppController::new(rt, settings, None);
+        for (submit, actions) in [
+            (
+                true,
+                vec![HotkeyAction::DictatePressed, HotkeyAction::DictateReleased],
+            ),
+            (false, vec![HotkeyAction::SubmitToggled]),
+        ] {
+            ctrl.state.lock().unwrap().starting = Some(StartingSession {
+                run_seq: 7,
+                submit,
+                cancelled: false,
+                released_at: None,
+            });
+            for action in actions {
+                ctrl.handle_hotkey(action);
+            }
+            let st = ctrl.state.lock().unwrap();
+            let starting = st.starting.as_ref().unwrap();
+            assert_eq!((starting.run_seq, starting.submit), (7, submit));
+            assert!(starting.released_at.is_none());
+        }
+    }
+
+    #[test]
+    fn new_bindings_are_checked_against_the_other_shortcut() {
+        let s = Settings::default();
+        let clashes = |slot, binding| clashes_with_other_shortcut(&s, slot, binding);
+        assert!(clashes(ShortcutSlot::Submit, "option_right"));
+        assert!(clashes(ShortcutSlot::Dictate, "command_right"));
+        assert!(!clashes(ShortcutSlot::Submit, ""));
+        assert!(!clashes(
+            ShortcutSlot::Dictate,
+            "option_right+command_right"
+        ));
     }
 }

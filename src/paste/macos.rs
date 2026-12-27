@@ -1,13 +1,15 @@
 //! macOS receipt-sequenced reliable paste using `NSPasteboard` lazy promises
 //! (`declareTypes:owner:`) and direct `CGEvent` `Cmd+V` injection.
 
-use crate::paste::input::{HeldPasteChord, press_paste_chord, release_paste_chord};
+use crate::paste::input::{HeldPasteChord, press_paste_chord, press_return, release_paste_chord};
 use crate::paste::{CHORD_HOLD_MS, TxState, WaitDecision, evaluate};
 use dispatch2::{DispatchQueue, DispatchTime};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSWorkspace,
+};
 use objc2_foundation::{NSArray, NSData, NSInteger, NSObject, NSString};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -358,6 +360,7 @@ fn run_on_main(
     text: &str,
     preserve_clipboard: bool,
     rt_handle: Option<tokio::runtime::Handle>,
+    on_receipt: Option<oneshot::Sender<()>>,
 ) -> Result<(), String> {
     flush_pending_on_main();
 
@@ -397,6 +400,7 @@ fn run_on_main(
 
     if let Ok(mut st) = state.lock() {
         st.injected_at = Some(Instant::now());
+        st.on_receipt = on_receipt;
     }
 
     let held_chord = match press_paste_chord() {
@@ -432,19 +436,53 @@ fn run_on_main(
     Ok(())
 }
 
-pub async fn paste_on_main_async(text: String, preserve_clipboard: bool) -> Result<(), String> {
+pub async fn paste_on_main_async(
+    text: String,
+    preserve_clipboard: bool,
+    on_receipt: Option<oneshot::Sender<()>>,
+) -> Result<(), String> {
     let _guard = async_paste_lock().lock().await;
     let rt_handle = tokio::runtime::Handle::try_current().ok();
     if MainThreadMarker::new().is_some() {
-        return run_on_main(&text, preserve_clipboard, rt_handle);
+        return run_on_main(&text, preserve_clipboard, rt_handle, on_receipt);
     }
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
-        let res = run_on_main(&text, preserve_clipboard, rt_handle);
+        let res = run_on_main(&text, preserve_clipboard, rt_handle, on_receipt);
         let _ = tx.send(res);
     });
     rx.await
         .map_err(|_| "Main thread dropped paste request".to_string())?
+}
+
+pub fn frontmost_app_pid() -> Option<i32> {
+    autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier())
+    })
+}
+
+/// Presses Return on the main thread if `target_pid` is still frontmost. Does nothing if the
+/// caller was cancelled before the main thread got to it.
+pub async fn press_return_if_frontmost(target_pid: i32) -> bool {
+    let (tx, rx) = oneshot::channel();
+    DispatchQueue::main().exec_async(move || {
+        if tx.is_closed() {
+            return;
+        }
+        let pressed = if frontmost_app_pid() != Some(target_pid) {
+            tracing::warn!("Frontmost app changed since dictation stopped; not pressing Enter");
+            false
+        } else if let Err(err) = press_return() {
+            tracing::error!(error = %err, "Failed to post Return CGEvent");
+            false
+        } else {
+            true
+        };
+        let _ = tx.send(pressed);
+    });
+    rx.await.unwrap_or(false)
 }
 
 pub fn copy_plain_text_async(text: &str) {

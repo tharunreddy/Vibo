@@ -1,5 +1,6 @@
 //! Persistent JSON settings for Vibo (`~/Library/Application Support/Vibo/settings.json`).
 
+use crate::hotkeys::{self, ShortcutSlot};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -13,7 +14,8 @@ static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const APP_NAME: &str = "Vibo";
 pub const DEFAULT_GEMINI_LIVE_ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-pub const DEFAULT_SHORTCUT: &str = "option_right+command_right";
+pub const DEFAULT_SHORTCUT: &str = "option_right";
+pub const DEFAULT_SUBMIT_SHORTCUT: &str = "command_right";
 pub const DEFAULT_HOLD_THRESHOLD_MS: u64 = 300;
 pub const DEFAULT_SOUND_VOLUME: f32 = 0.7;
 pub const DEFAULT_LOCAL_ASR_LANGUAGE: &str = "en";
@@ -207,8 +209,10 @@ pub struct Settings {
     pub local_splash_model: String,
     /// System prompt sent verbatim to Splash for post-processing local transcripts.
     pub post_process_prompt: String,
-    /// `handy-keys` binding string, e.g. `"option_right+command_right"` or `"option+space"`.
+    /// `handy-keys` binding string, e.g. `"option_right"` or `"option+space"`.
     pub shortcut: String,
+    /// Second shortcut that toggles recording, then pastes and presses Enter. Empty = off.
+    pub submit_shortcut: String,
     pub shortcut_activation: ShortcutActivation,
     pub hold_threshold_ms: u64,
     /// Selected input device name (`None` = system default).
@@ -243,6 +247,7 @@ impl fmt::Debug for Settings {
             .field("local_splash_base_url", &self.local_splash_base_url)
             .field("local_splash_model", &self.local_splash_model)
             .field("shortcut", &self.shortcut)
+            .field("submit_shortcut", &self.submit_shortcut)
             .field("shortcut_activation", &self.shortcut_activation)
             .field("hold_threshold_ms", &self.hold_threshold_ms)
             .field("microphone", &self.microphone)
@@ -274,6 +279,7 @@ impl Default for Settings {
             local_splash_model: DEFAULT_SPLASH_MODEL.to_string(),
             post_process_prompt: DEFAULT_POST_PROCESS_PROMPT.to_string(),
             shortcut: DEFAULT_SHORTCUT.to_string(),
+            submit_shortcut: DEFAULT_SUBMIT_SHORTCUT.to_string(),
             shortcut_activation: ShortcutActivation::HoldOrToggle,
             hold_threshold_ms: DEFAULT_HOLD_THRESHOLD_MS,
             microphone: None,
@@ -404,6 +410,17 @@ impl Settings {
                 Ok(mut parsed) => {
                     if parsed.shortcut.trim().is_empty() {
                         parsed.shortcut = DEFAULT_SHORTCUT.to_string();
+                    }
+                    let submit = &parsed.submit_shortcut;
+                    if hotkeys::parse_binding(ShortcutSlot::Submit, submit).is_err()
+                        || hotkeys::shortcuts_conflict(&parsed.shortcut, submit)
+                    {
+                        tracing::warn!(
+                            shortcut = %parsed.shortcut,
+                            submit_shortcut = %submit,
+                            "Submit shortcut is invalid or clashes with the main one; turning it off"
+                        );
+                        parsed.submit_shortcut.clear();
                     }
                     if !parsed.sound_volume.is_finite() {
                         parsed.sound_volume = DEFAULT_SOUND_VOLUME;
@@ -711,10 +728,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn defaults_use_right_option_command_and_cloud_engine() {
+    fn defaults_use_right_option_right_command_and_cloud_engine() {
         let s = Settings::default();
         assert_eq!(s.engine, DictationEngine::Cloud);
-        assert_eq!(s.shortcut, "option_right+command_right");
+        assert_eq!(s.shortcut, "option_right");
+        assert_eq!(s.submit_shortcut, "command_right");
         assert!(s.language_codes.is_empty());
         assert_eq!(s.shortcut_activation, ShortcutActivation::HoldOrToggle);
         assert_eq!(s.effective_splash_port(), DEFAULT_SPLASH_PORT);
@@ -814,6 +832,30 @@ mod tests {
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded.gemini_api_key, "test-secret");
         assert_eq!(loaded.shortcut, "option+space");
+    }
+
+    #[test]
+    fn loads_submit_shortcut_and_turns_off_unusable_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (json, expected) in [
+            (r#"{"shortcut": "option_right"}"#, "command_right"),
+            (
+                r#"{"shortcut": "option_right+command_right"}"#,
+                "command_right",
+            ),
+            (r#"{"shortcut": "command_right"}"#, ""),
+            (r#"{"submit_shortcut": ""}"#, ""),
+            (r#"{"submit_shortcut": "not a key"}"#, ""),
+            (r#"{"submit_shortcut": "ctrl+space"}"#, "ctrl+space"),
+        ] {
+            fs::write(&path, json).unwrap();
+            assert_eq!(
+                Settings::load_from(&path).submit_shortcut,
+                expected,
+                "{json}"
+            );
+        }
     }
 
     #[test]

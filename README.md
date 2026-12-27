@@ -87,10 +87,11 @@ Click the **Vibo** menu bar icon and select **Permissions…**, then grant:
 
 ### 4. Dictate Anywhere
 
-Focus any text field and use **`Right ⌥ + Right ⌘`** (default):
+Focus any text field and use **`Right ⌥`** (default):
 
 - **Hold** (> 300 ms) and speak, then **release** to transcribe and paste.
 - **Tap** to start hands-free recording, then **tap again** to stop and paste.
+- Or tap **`Right ⌘`** to start and tap it again to stop, paste, and **press Enter** — for chat boxes and terminals. Only a quick tap on its own counts, so combos like `⌘C` still work.
 - Press **`Esc`** (or click **`×`** on the floating pill) at any time to cancel.
 
 ---
@@ -109,7 +110,7 @@ Focus any text field and use **`Right ⌥ + Right ⌘`** (default):
 - **Native Audio Feedback** — Crisp `NSSound` start/stop chimes with `Pop` and `Marimba` themes.
 
 ### Reliable Hotkeys, Audio & Cursor Paste
-- **Flexible Global Hotkeys (`handy-keys`)** — Supports side-specific modifier-only shortcuts (which keep working under macOS Secure Event Input) plus standard modifier + key combos. Includes an **Interactive Shortcut Recorder**, built-in presets (`Right ⌥ + Right ⌘`, `⌥ + Space`, `Right ⌥`, `Right ⌘`), and three activation modes (**Hold or Toggle**, **Push to Talk**, **Toggle**).
+- **Flexible Global Hotkeys (`handy-keys`)** — Supports side-specific modifier-only shortcuts (which keep working under macOS Secure Event Input) plus standard modifier + key combos. Includes an **Interactive Shortcut Recorder**, built-in presets (`Right ⌥`, `⌥ + Space`, `Right ⌘`), and three activation modes (**Hold or Toggle**, **Push to Talk**, **Toggle**).
 - **Lock-Free Audio Pipeline** — Captures audio via `cpal` into a wait-free SPSC ring buffer (`rtrb`) with zero-allocation mono downmixing, `rubato` FFT resampling to 16 kHz PCM, and detached CoreAudio stream teardown.
 - **Receipt-Sequenced Cursor Paste** — Publishes transcripts to `NSPasteboard` as a lazy promise tagged with transient/concealed markers (ignored by clipboard managers like Maccy and Paste), injects a keyboard-layout-aware `Cmd+V` via Carbon TIS + `CGEvent`, waits for the target app's read receipt, and restores your previous clipboard (text, PNG, or TIFF) without clobbering newer copies.
 - **Built-in Telemetry & Word Counts** — Displays daily and all-time dictated word counts plus last-run latency breakdown directly in the menu bar, backed by structured JSONL logs on disk.
@@ -183,7 +184,8 @@ Most options can be configured directly from the menu bar; advanced options can 
 | `local_splash_base_url` | `string` | `""` | Optional custom OpenAI-compatible base URL. Empty uses `http://127.0.0.1:<local_splash_port>/v1`. |
 | `local_splash_model` | `string` | `"unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M"` | Splash model ID used for local post-processing (legacy `local_kapitsa_*` keys in `settings.json` are ignored in favor of Splash defaults). |
 | `post_process_prompt` | `string` | *(Handy Optimized 200T + `{{vocabulary}}`)* | System prompt sent to Splash for local post-processing (editable from the menu bar). Include `{{vocabulary}}` where custom vocabulary entries should be injected (omitted cleanly when empty). |
-| `shortcut` | `string` | `"option_right+command_right"` | `handy-keys` binding string (e.g. `"option+space"`, `"option_right"`, `"command_right"`). |
+| `shortcut` | `string` | `"option_right"` | `handy-keys` binding string (e.g. `"option+space"`, `"option_right"`, `"command_right"`). |
+| `submit_shortcut` | `string` | `"command_right"` | Second shortcut that toggles recording, then pastes and presses Enter. `""` turns it off; so does a binding that clashes with `shortcut`. |
 | `shortcut_activation` | `string` | `"hold_or_toggle"` | `"hold_or_toggle"`, `"push_to_talk"`, or `"toggle"`. |
 | `hold_threshold_ms` | `number` | `300` | Hold duration (ms) distinguishing hold vs. tap in `hold_or_toggle` mode. |
 | `microphone` | `string \| null` | `null` | Exact input device name, or `null` for System Default. |
@@ -191,14 +193,14 @@ Most options can be configured directly from the menu bar; advanced options can 
 | `sound_feedback` | `bool` | `true` | Enable/disable start and stop chimes. |
 | `sound_theme` | `string` | `"pop"` | Chime sound theme: `"pop"` or `"marimba"`. |
 | `sound_volume` | `number` | `0.7` | Chime playback volume (`0.0`–`1.0`). |
-| `append_trailing_space` | `bool` | `true` | Append a trailing space after each pasted transcript. |
+| `append_trailing_space` | `bool` | `true` | Append a trailing space after each pasted transcript (never when Enter follows). |
 | `preserve_clipboard` | `bool` | `true` | Restore previous clipboard contents after the target app reads the paste. |
 | `launch_at_login` | `bool` | `false` | Register/unregister macOS Login Item via `SMAppService`. |
 | `log_transcript_text` | `bool` | `true` | Include transcript text (final and, in Local Mode, raw) in `transcriptions.jsonl` (application logs never include transcript text). |
 | `log_level` | `string` | `"info"` | Tracing log level (overridden by `RUST_LOG` when set). |
 
 > [!NOTE]
-> **Secure Event Input:** When macOS Secure Keyboard Entry is active (for example, in a password field or Terminal with Secure Keyboard Entry enabled), macOS blocks global shortcuts that include regular keys (such as `⌥ + Space`). Modifier-only shortcuts like the default `Right ⌥ + Right ⌘` continue working normally.
+> **Secure Event Input:** When macOS Secure Keyboard Entry is active (for example, in a password field or Terminal with Secure Keyboard Entry enabled), macOS blocks global shortcuts that include regular keys (such as `⌥ + Space`). Modifier-only shortcuts like the default `Right ⌥` and `Right ⌘` continue working normally.
 
 ---
 
@@ -210,6 +212,7 @@ Choose **Open Logs Folder** from the menu bar or inspect `~/Library/Logs/Vibo/`:
 - **`transcriptions.jsonl`** — Append-only per-dictation latency records (`schema_version: 1`) containing:
   - `outcome` (`success`, `empty`, `silent`, `failed`, `cancelled`), `mode`, `model`, `microphone`, `standby_hit`
   - Latency milestones in ms: `audio_duration_ms`, `mic_ready_ms`, `connect_ms`, `first_partial_ms`, `stop_to_eos_ms`, `eos_to_final_ms`, `asr_ms`, `post_process_ms`, `post_process_model`, `stop_to_final_ms`, `paste_ms`, `stop_to_paste_ms`
+  - `enter_sent` for the paste + Enter shortcut: `false` if the app didn't read the paste within 1.5 s or you switched apps
   - `post_process_skipped` when a Local Mode transcript was pasted unpolished: `loading`, `unavailable`, `failed` (the request failed), or `unusable_reply` (an empty or cut-off reply)
   - `transcript_chars`, `transcript_words`, and (when `log_transcript_text` is `true`) `transcript` plus, in Local Mode, `raw_transcript` (Cohere output before post-processing)
 

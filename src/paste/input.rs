@@ -12,6 +12,8 @@ use std::ffi::c_void;
 const ANSI_V_KEYCODE: u16 = 9;
 // kVK_Command (Left Command)
 const COMMAND_KEYCODE: u16 = 55;
+// kVK_Return
+const RETURN_KEYCODE: u16 = 36;
 const KEYCODE_COUNT: u16 = 128;
 const UC_KEY_ACTION_DISPLAY: u16 = 3;
 const UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
@@ -175,4 +177,21 @@ pub fn release_paste_chord(_held: HeldPasteChord) {
         CGEvent::set_flags(Some(&cmd_up), CGEventFlags::empty());
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&cmd_up));
     }
+}
+
+/// Taps Return with no modifiers, whatever the user is physically holding.
+pub fn press_return() -> Result<(), String> {
+    let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
+        "Failed to create CGEventSource (check Accessibility permission)".to_string()
+    })?;
+    let event = |down| {
+        let event = CGEvent::new_keyboard_event(Some(&source), RETURN_KEYCODE, down)
+            .ok_or_else(|| "Failed to create Return key event".to_string())?;
+        CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+        Ok::<_, String>(event)
+    };
+    let (down, up) = (event(true)?, event(false)?);
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down));
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&up));
+    Ok(())
 }

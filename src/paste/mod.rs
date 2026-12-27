@@ -9,10 +9,15 @@ pub mod input;
 pub mod macos;
 
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 pub const QUIET_PERIOD: Duration = Duration::from_millis(200);
 pub const RESTORE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const CHORD_HOLD_MS: u64 = 60;
+/// How long the target app has to read the pasted text before Enter is given up on.
+const SUBMIT_RECEIPT_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Time for the target app to insert the text it just read before Enter arrives.
+const SUBMIT_SETTLE: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 pub(crate) struct TxState {
@@ -22,6 +27,8 @@ pub(crate) struct TxState {
     pub ownership_lost: bool,
     pub cancelled: bool,
     pub logged_receipt: bool,
+    /// Fired on the first read after `Cmd+V`, when the caller waits to press Enter.
+    pub on_receipt: Option<oneshot::Sender<()>>,
 }
 
 impl TxState {
@@ -33,11 +40,17 @@ impl TxState {
             ownership_lost: false,
             cancelled: false,
             logged_receipt: false,
+            on_receipt: None,
         }
     }
 
     pub fn record_receipt(&mut self, at: Instant) {
         self.receipts.push(at);
+        if self.injected_at.is_some_and(|injected| at >= injected)
+            && let Some(tx) = self.on_receipt.take()
+        {
+            let _ = tx.send(());
+        }
         if !self.logged_receipt
             && let Some(injected) = self.injected_at
             && at >= injected
@@ -102,7 +115,53 @@ pub fn clear_presnapshot() {
 /// occupying a Tokio blocking thread. Resolves as soon as the `Cmd+V` chord is posted;
 /// clipboard restoration finishes asynchronously via event-driven receipt tracking.
 pub async fn paste_at_cursor_async(text: String, preserve_clipboard: bool) -> Result<(), String> {
-    macos::paste_on_main_async(text, preserve_clipboard).await
+    macos::paste_on_main_async(text, preserve_clipboard, None).await
+}
+
+/// A posted paste whose text the target app may not have read yet.
+pub struct PendingSubmit {
+    receipt: oneshot::Receiver<()>,
+    pasted_at: Instant,
+}
+
+/// Like [`paste_at_cursor_async`], but returns a token for pressing Enter afterwards.
+pub async fn paste_for_submit_async(
+    text: String,
+    preserve_clipboard: bool,
+) -> Result<PendingSubmit, String> {
+    let (tx, receipt) = oneshot::channel();
+    macos::paste_on_main_async(text, preserve_clipboard, Some(tx)).await?;
+    Ok(PendingSubmit {
+        receipt,
+        pasted_at: Instant::now(),
+    })
+}
+
+impl PendingSubmit {
+    /// Presses Enter once the target app has read the pasted text. Returns `false` without
+    /// pressing it if the text was never read or `target_pid` is no longer the frontmost app.
+    /// Dropping the future cancels the key press.
+    pub async fn press_enter(self, target_pid: Option<i32>) -> bool {
+        let Some(target_pid) = target_pid else {
+            return false;
+        };
+        match tokio::time::timeout(SUBMIT_RECEIPT_TIMEOUT, self.receipt).await {
+            Ok(Ok(())) => {}
+            _ => {
+                tracing::warn!("Target app didn't read the pasted text; not pressing Enter");
+                return false;
+            }
+        }
+        let command_released_at = self.pasted_at + Duration::from_millis(CHORD_HOLD_MS);
+        let ready_at = Instant::now().max(command_released_at) + SUBMIT_SETTLE;
+        tokio::time::sleep_until(ready_at.into()).await;
+        macos::press_return_if_frontmost(target_pid).await
+    }
+}
+
+/// Process ID of the app that currently receives keyboard input.
+pub fn frontmost_app_pid() -> Option<i32> {
+    macos::frontmost_app_pid()
 }
 
 /// Copies `text` plainly to the general macOS pasteboard (for "Copy Last Transcript").
@@ -145,5 +204,35 @@ mod tests {
             evaluate(&s, Instant::now()),
             WaitDecision::WaitUntil(_)
         ));
+    }
+
+    #[test]
+    fn receipt_signal_fires_only_for_reads_after_injection() {
+        let (tx, mut rx) = oneshot::channel();
+        let mut s = TxState::new();
+        s.on_receipt = Some(tx);
+        let injected = Instant::now();
+        s.record_receipt(injected);
+        assert!(rx.try_recv().is_err());
+
+        s.injected_at = Some(injected);
+        s.record_receipt(injected - Duration::from_millis(1));
+        assert!(rx.try_recv().is_err());
+
+        s.record_receipt(injected + Duration::from_millis(1));
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn enter_is_not_pressed_without_a_target_or_a_read() {
+        for target in [None, Some(1)] {
+            let (tx, receipt) = oneshot::channel();
+            drop(tx);
+            let pending = PendingSubmit {
+                receipt,
+                pasted_at: Instant::now(),
+            };
+            assert!(!pending.press_enter(target).await);
+        }
     }
 }
