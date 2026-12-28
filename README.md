@@ -58,7 +58,18 @@ cd Vibo
 ./scripts/install-macos.sh
 ```
 
-This builds the Rust release binary (and on Apple Silicon, the bundled `vibo-cohere-helper` Swift Metal helper), generates `Vibo.icns`, assembles and ad-hoc signs `/Applications/Vibo.app` with `macos/Entitlements.plist`, resets TCC permissions, and launches Vibo in your menu bar.
+This builds the Rust release binary (and on Apple Silicon, the bundled `vibo-cohere-helper` Swift Metal helper), generates `Vibo.icns`, assembles and signs `/Applications/Vibo.app` with `macos/Entitlements.plist`, and launches Vibo in your menu bar.
+
+#### Keep permissions between builds
+
+macOS sees a changed build as a new app and drops its Microphone and Accessibility permissions, unless both builds are signed with the same certificate. If you don't have one yet, the installer offers to create it: a self-signed certificate named `Vibo Local Signing`, added to your keychain and valid for 10 years. If macOS asks whether `codesign` may use the key, choose **Always Allow**, then grant the permissions one more time. Later installs find the certificate and use it, so your permissions stay.
+
+If you say no, the app is signed ad hoc and you grant the permissions again after each changed build. To create the certificate without being asked, for example from another script, pass `--create-certificate`.
+
+> [!NOTE]
+> With a certificate, macOS gives the permissions to any app signed with it as Vibo, not only to one exact build. After **Always Allow**, other software running under your account could use `codesign` to sign an app that way.
+
+To sign with a certificate you already have, set `VIBO_SIGN_IDENTITY` to its name. If you delete or replace the certificate, you'll need to grant the permissions again.
 
 ### 2. Set Up Your Engine
 

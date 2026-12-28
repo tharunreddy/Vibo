@@ -8,16 +8,32 @@ INSTALL_PATH="/Applications/${APP_NAME}.app"
 MIN_RUST_MAJOR=1
 MIN_RUST_MINOR=85
 
-RESET_TCC=1
+# Certificate to sign with (see README, "Keep permissions between builds"). Without it, the app is signed ad hoc.
+DEFAULT_SIGN_NAME="Vibo Local Signing"
+SIGN_NAME="${VIBO_SIGN_IDENTITY:-$DEFAULT_SIGN_NAME}"
+
+CREATE_CERTIFICATE=0
+KEEP_PERMISSIONS=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --create-certificate)
+            CREATE_CERTIFICATE=1
+            shift
+            ;;
         --keep-permissions)
-            RESET_TCC=0
+            KEEP_PERMISSIONS=1
             shift
             ;;
         -h|--help)
-            echo "Usage: $0 [--keep-permissions]"
+            echo "Usage: $0 [--create-certificate] [--keep-permissions]"
             echo "Builds, signs, and installs /Applications/${APP_NAME}.app."
+            echo
+            echo "macOS permissions are kept when the new build has the same signing requirement as the"
+            echo "installed one, and reset otherwise. To keep them between builds, sign with a code signing"
+            echo "certificate named '${DEFAULT_SIGN_NAME}' (or set VIBO_SIGN_IDENTITY to another name)."
+            echo
+            echo "  --create-certificate  Create that certificate without asking, if you don't have it."
+            echo "  --keep-permissions    Warn if the permissions can't be kept."
             exit 0
             ;;
         *)
@@ -47,6 +63,56 @@ prompt_yes_no() {
     fi
     read -r -p "$prompt " reply || return 1
     [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# Prints the SHA-1 of the first code signing certificate named $1, or nothing. Self-signed certificates
+# that aren't marked as trusted are listed only without `-v`, and codesign can still use them.
+find_sign_identity() {
+    security find-identity -p codesigning 2>/dev/null | NAME="$1" awk '
+        !found && index($0, "\"" ENVIRON["NAME"] "\"") && $2 ~ /^[0-9A-Fa-f]+$/ { print $2; found = 1 }
+    '
+}
+
+# Creates a self-signed code signing certificate named $1 (valid for 10 years) in the default keychain.
+# Runs in a subshell so the private key's temporary files are removed however it ends. Each step checks for
+# failure itself, because `set -e` is off inside a function called from a condition.
+create_sign_identity() (
+    dir="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$dir"' EXIT
+    cat > "$dir/cert.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $1
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+EOF
+    # Apple's openssl, because `security` can't read the .p12 files that OpenSSL 3 writes by default.
+    /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$dir/cert.cnf" \
+        -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null || exit 1
+    /usr/bin/openssl pkcs12 -export -inkey "$dir/key.pem" -in "$dir/cert.pem" -name "$1" \
+        -passout pass:vibo -out "$dir/identity.p12" || exit 1
+    security import "$dir/identity.p12" -P vibo -T /usr/bin/codesign >/dev/null
+)
+
+# Asks whether to create the certificate; Enter means yes. Without a terminal to ask in, the answer is no.
+confirm_create_certificate() {
+    local reply=""
+    [[ -t 0 ]] || return 1
+    echo "macOS drops ${APP_NAME}'s permissions whenever a build changes, unless builds are signed with the same certificate."
+    echo "This adds a self-signed certificate and its private key to your keychain."
+    read -r -p "Create a local signing certificate so macOS keeps ${APP_NAME}'s permissions between builds? [Y/n] " reply || return 1
+    [[ -z "$reply" || "$reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# Prints the requirement macOS stores with each permission and checks the app against, or nothing.
+# Signed ad hoc, it is the hash of that exact build, so any change to the app loses its permissions.
+designated_requirement() {
+    { codesign -d -r- "$1" 2>/dev/null || true; } | sed -n 's/^#* *designated => //p'
 }
 
 preflight_checks() {
@@ -103,6 +169,31 @@ preflight_checks() {
 }
 
 preflight_checks
+
+SIGN_ID="$(find_sign_identity "$SIGN_NAME")"
+if [[ -z "$SIGN_ID" ]]; then
+    if [[ -n "${VIBO_SIGN_IDENTITY:-}" ]]; then
+        echo "Error: No code signing certificate named '$SIGN_NAME' found (VIBO_SIGN_IDENTITY)."
+        exit 1
+    fi
+    if [[ "$CREATE_CERTIFICATE" -eq 1 ]] || confirm_create_certificate; then
+        echo "==> Creating code signing certificate '$SIGN_NAME' in your keychain..."
+        if create_sign_identity "$SIGN_NAME"; then
+            SIGN_ID="$(find_sign_identity "$SIGN_NAME")"
+        fi
+        if [[ -n "$SIGN_ID" ]]; then
+            echo "    If macOS asks whether codesign may use the key, choose Always Allow."
+        elif [[ "$CREATE_CERTIFICATE" -eq 1 ]]; then
+            echo "Error: Couldn't create the code signing certificate."
+            exit 1
+        else
+            echo "WARNING: Couldn't create the certificate. Signing ad hoc instead." >&2
+        fi
+    fi
+    SIGN_ID="${SIGN_ID:--}"
+elif [[ "$CREATE_CERTIFICATE" -eq 1 ]]; then
+    echo "==> Using your existing code signing certificate '$SIGN_NAME'"
+fi
 
 echo "==> Building ${APP_NAME} (release)..."
 cd "$ROOT_DIR"
@@ -268,14 +359,24 @@ PLIST
     fi
 fi
 
-echo "==> Signing ${APP_NAME}.app with Entitlements.plist..."
+if [[ "$SIGN_ID" == "-" ]]; then
+    echo "==> Signing ${APP_NAME}.app ad hoc with Entitlements.plist..."
+else
+    echo "==> Signing ${APP_NAME}.app as '$SIGN_NAME' with Entitlements.plist..."
+fi
 if [[ -n "$HELPER_BIN" ]]; then
     if [[ -n "$HELPER_BUNDLE" ]]; then
-        codesign --force --sign - "$STAGE_APP/Contents/Helpers/cohere-metal/$(basename "$HELPER_BUNDLE")"
+        codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Helpers/cohere-metal/$(basename "$HELPER_BUNDLE")"
     fi
-    codesign --force --sign - "$STAGE_APP/Contents/Helpers/cohere-metal/vibo-cohere-helper"
+    codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Helpers/cohere-metal/vibo-cohere-helper"
 fi
-codesign --force --sign - --entitlements "$ROOT_DIR/macos/Entitlements.plist" "$STAGE_APP"
+codesign --force --sign "$SIGN_ID" --entitlements "$ROOT_DIR/macos/Entitlements.plist" "$STAGE_APP"
+
+OLD_REQUIREMENT=""
+if [[ -d "$INSTALL_PATH" ]]; then
+    OLD_REQUIREMENT="$(designated_requirement "$INSTALL_PATH")"
+fi
+NEW_REQUIREMENT="$(designated_requirement "$STAGE_APP")"
 
 echo "==> Stopping any running ${APP_NAME}..."
 pkill -x "${APP_NAME}" 2>/dev/null || true
@@ -291,11 +392,21 @@ if [[ -d "$INSTALL_PATH" ]]; then
 fi
 mv "$STAGE_APP" "$INSTALL_PATH"
 
-if [[ "$RESET_TCC" -eq 1 ]]; then
-    echo "==> Resetting macOS TCC permissions for ${BUNDLE_ID}..."
-    tccutil reset All "$BUNDLE_ID" 2>/dev/null || true
+if [[ -n "$NEW_REQUIREMENT" && "$NEW_REQUIREMENT" == "$OLD_REQUIREMENT" ]]; then
+    echo "==> Keeping existing macOS TCC permissions (same signing requirement)"
 else
-    echo "==> Keeping existing macOS TCC permissions (--keep-permissions)"
+    # macOS won't accept the old permissions for this build. Left in place, they would still look
+    # switched on in System Settings, so clear them and let macOS ask again.
+    if [[ "$KEEP_PERMISSIONS" -eq 1 ]]; then
+        echo "WARNING: Can't keep permissions: macOS sees this build as a different app than the installed one." >&2
+        if [[ "$SIGN_ID" == "-" ]]; then
+            echo "         Run with --create-certificate once to keep them between later builds (see README)." >&2
+        else
+            echo "         Builds signed with '$SIGN_NAME' will keep them from now on." >&2
+        fi
+    fi
+    echo "==> Resetting macOS TCC permissions for ${BUNDLE_ID} (grant them again in Vibo → Permissions…)..."
+    tccutil reset All "$BUNDLE_ID" 2>/dev/null || true
 fi
 
 echo "==> Installed to ${INSTALL_PATH} ($(du -sh "$INSTALL_PATH" | awk '{print $1}'))"

@@ -2,6 +2,16 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.7.3] - 2026-12-27
+
+### Added
+
+- **Keep permissions between builds** — `scripts/install-macos.sh` signs with a code signing certificate named `Vibo Local Signing` when there is one (or the one named in `VIBO_SIGN_IDENTITY`), so macOS keeps Microphone and Accessibility permissions from one build to the next. If there is no certificate, the script offers to create one; `--create-certificate` creates it without asking.
+
+### Fixed
+
+- **`--keep-permissions` no longer leaves permissions that don't work** — macOS ignores the old permissions when an ad-hoc signed build changes, but they could still look switched on. The install script now keeps permissions only when the new build has the same signing requirement as the installed one. Otherwise it resets them, with a warning if you passed the flag.
+
 ## [1.7.2] - 2026-12-27
 
 ### Changed
