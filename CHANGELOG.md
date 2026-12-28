@@ -2,6 +2,12 @@
 
 All notable changes to Vibo are documented in this file.
 
+## [1.7.2] - 2026-12-27
+
+### Changed
+
+- **Dependency updates** — Updated `cohere-metal` to `7751b76`. Local Mode no longer risks adding a leftover word from an earlier dictation when the decoder runs to its length limit on a short clip.
+
 ## [1.7.1] - 2026-12-27
 
 ### Changed

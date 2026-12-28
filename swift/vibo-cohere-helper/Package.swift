@@ -8,7 +8,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/BradleyFarquharson/cohere-metal.git",
-            revision: "640c71845dbeffbc989d0a33264a73974c24953d"
+            revision: "7751b76f18fb2db27aea3417a72740ee1e74e704"
         ),
     ],
     targets: [
